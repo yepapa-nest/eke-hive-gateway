@@ -652,3 +652,66 @@ async def test_idempotent_settlement_and_orphan_reservation_reaper(tmp_path):
                     await conn.execute("DELETE FROM accounts WHERE account_id = $1", created_account_id)
             async with db.pool.acquire() as conn:
                 await conn.execute("DELETE FROM workers WHERE worker_id = $1", cfg.default_worker_id)
+
+
+@pytest.mark.skipif(not RUN_INTEGRATION, reason="Set EHG_RUN_INTEGRATION_TESTS=1 to run Redis/PostgreSQL tests")
+@pytest.mark.asyncio
+async def test_stream_ttft_ignores_initial_role_only_chunk(tmp_path):
+    """TTFT must be measured at the first generated token delta, not at an initial role-only or keepalive SSE chunk."""
+    cfg = _make_integration_settings(tmp_path)
+    app = create_app(cfg)
+    created_account_id = None
+
+    class _DelayedRoleStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b": keepalive\n\n"
+            yield b'data: {"id":"cmpl-ttft","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}\n\n'
+            await asyncio.sleep(0.12)
+            yield b'data: {"id":"cmpl-ttft","choices":[{"index":0,"delta":{"reasoning_content":"Step"}}]}\n\n'
+            await asyncio.sleep(0.05)
+            yield b'data: {"id":"cmpl-ttft","choices":[{"index":0,"delta":{"content":"Done"}}]}\n\n'
+            yield (
+                b'data: {"id":"cmpl-ttft","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],'
+                b'"usage":{"prompt_tokens":2000,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":500}}}\n\n'
+            )
+            yield b"data: [DONE]\n\n"
+
+    async def mock_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/health"):
+            return httpx.Response(200, json={"ok": True, "state": "ready", "daemon": {"sessions": 1, "resident": 10240, "slots": 10240}})
+        return httpx.Response(200, stream=_DelayedRoleStream(), headers={"content-type": "text/event-stream"})
+
+    async with app.router.lifespan_context(app):
+        await app.state.gw.http_client.aclose()
+        app.state.gw.http_client = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
+
+        manual = await app.state.gw.db.create_manual_account_and_key(quota_credits=100_000, note="ttft-test", label="ttft-test")
+        created_account_id = manual["account_id"]
+        api_key = manual["api_key"]
+
+        try:
+            async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+                r = await client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json={"model": "qwen4-assistant", "messages": [{"role": "user", "content": "Hello"}], "stream": True},
+                )
+                assert r.status_code == 200
+                assert "data: [DONE]" in r.text
+
+            async with app.state.gw.db.pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    "SELECT ttft_ms, latency_ms, status FROM usage_ledger WHERE account_id = $1 ORDER BY created_at DESC LIMIT 1",
+                    created_account_id,
+                )
+            assert row is not None
+            assert row["status"] == "ok"
+            assert row["ttft_ms"] >= 100
+            assert row["latency_ms"] >= row["ttft_ms"]
+        finally:
+            if created_account_id:
+                async with app.state.gw.db.pool.acquire() as conn:
+                    await conn.execute("DELETE FROM usage_ledger WHERE account_id = $1", created_account_id)
+                    await conn.execute("DELETE FROM accounts WHERE account_id = $1", created_account_id)
+            async with app.state.gw.db.pool.acquire() as conn:
+                await conn.execute("DELETE FROM workers WHERE worker_id = $1", cfg.default_worker_id)

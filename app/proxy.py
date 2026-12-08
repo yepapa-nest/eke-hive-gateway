@@ -104,7 +104,7 @@ class GatewayState:
 
         conc = runtime_settings.get("concurrency_limits") or {}
         global_max = int(conc.get("max_concurrent_requests", 10))
-        key_max = int(conc.get("per_key_concurrency", 2))
+        key_max = int(conc.get("per_key_concurrency", 4))
         profile_max = int(profile.get("max_concurrent", 10))
         global_ctx_max = int(conc.get("max_active_ctx_tokens", 280_000))
 
@@ -1071,10 +1071,7 @@ async def _handle_stream(
                         status_label = "cancelled"
                         stream_err_code = "client_disconnected"
                     break
-                if ttft_ms == 0 and chunk:
-                    ttft_ms = int((time.monotonic() - t_start) * 1000)
-
-                # Inspect SSE lines for usage without altering chunk bytes
+                # Inspect SSE lines for first generated token (TTFT) and usage without altering chunk bytes
                 buf += utf8_dec.decode(chunk, final=False)
                 if len(buf) > _MAX_SSE_LINE_BUF and "\n" not in buf:
                     buf = ""
@@ -1102,6 +1099,8 @@ async def _handle_stream(
                         if isinstance(choices, list) and choices:
                             delta = choices[0].get("delta")
                             if isinstance(delta, dict) and (delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls")):
+                                if ttft_ms == 0:
+                                    ttft_ms = max(1, int((time.monotonic() - t_start) * 1000))
                                 delta_chunks += 1
 
                 yield chunk
@@ -1128,6 +1127,8 @@ async def _handle_stream(
                     logger.warning("Failed to close upstream stream for %s: %s", req_id, exc)
 
                 latency_ms = int((time.monotonic() - t_start) * 1000)
+                if ttft_ms == 0 and status_label == "ok":
+                    ttft_ms = latency_ms
                 if not usage_seen:
                     if status_label in ("cancelled", "ok"):
                         prompt_tok = eff.estimated_input_tokens

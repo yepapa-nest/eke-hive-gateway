@@ -202,7 +202,7 @@ DEFAULT_RUNTIME_SETTINGS: dict[str, Any] = {
     "concurrency_limits": {
         "max_concurrent_requests": 10,
         "max_active_ctx_tokens": 280_000,
-        "per_key_concurrency": 2,
+        "per_key_concurrency": 4,
         "min_reserve_output_tokens": 128,
     },
     "key_issue_enabled": True,

@@ -825,7 +825,7 @@
     $("pol-max-thinking").value = normLv(rs.max_thinking_level);
     $("pol-max-conc").value = conc.max_concurrent_requests ?? 10;
     $("pol-max-active-ctx").value = conc.max_active_ctx_tokens ?? 280000;
-    $("pol-per-key-conc").value = conc.per_key_concurrency ?? 2;
+    $("pol-per-key-conc").value = conc.per_key_concurrency ?? 4;
     $("pol-min-reserve").value = conc.min_reserve_output_tokens ?? 128;
 
     $("pol-rate-in").value = rates.uncached_input ?? 1.0;
