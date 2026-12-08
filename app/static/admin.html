@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Eke Hive Gateway — Operations Console</title>
-  <link rel="stylesheet" href="/admin/static/admin.css?v=5" />
+  <link rel="stylesheet" href="/admin/static/admin.css?v=6" />
 </head>
 <body>
   <div class="shell">
@@ -323,9 +323,8 @@
               <div class="field">
                 <label>Max Thinking Level (Auto-Clamp Ceiling)</label>
                 <select id="pol-max-thinking">
-                  <option value="off">off</option>
+                  <option value="none">none</option>
                   <option value="low">low</option>
-                  <option value="medium">medium</option>
                   <option value="high">high (Default)</option>
                   <option value="xhigh">xhigh</option>
                 </select>
@@ -520,8 +519,6 @@
               <select id="led-profile">
                 <option value="">All Profiles</option>
                 <option value="qwen4-assistant">qwen4-assistant</option>
-                <option value="qwen4-summary">qwen4-summary</option>
-                <option value="qwen4-dev">qwen4-dev</option>
               </select>
               <input type="search" id="led-account" placeholder="Filter account_id..." />
               <button class="btn btn-secondary" id="btn-led-search">Filter</button>
@@ -591,6 +588,6 @@
     </div>
   </div>
 
-  <script src="/admin/static/admin.js?v=5"></script>
+  <script src="/admin/static/admin.js?v=6"></script>
 </body>
 </html>

@@ -8,10 +8,11 @@ from urllib.parse import urlparse
 import asyncpg
 
 from app.config import Settings
+from app.policy import normalize_thinking_level
 from app.schema import DEFAULT_PROFILES, DEFAULT_RUNTIME_SETTINGS, SCHEMA_SQL, json_dumps
 from app.security import generate_api_key, generate_id, hash_api_key, hash_identity
 
-VALID_THINKING_LEVELS = {"off", "low", "medium", "high", "xhigh"}
+VALID_THINKING_LEVELS = {"none", "low", "high", "xhigh"}
 VALID_ACCOUNT_STATUSES = {"active", "suspended", "banned"}
 VALID_KEY_DEFAULT_STATUSES = {"active", "disabled"}
 
@@ -156,7 +157,7 @@ class Database:
                     raise ValueError("max_context_length must be >= 1024")
                 validated[k] = iv
             elif k == "max_thinking_level":
-                sv = str(v).strip().lower()
+                sv = normalize_thinking_level(v)
                 if sv not in VALID_THINKING_LEVELS:
                     raise ValueError(f"max_thinking_level must be one of {sorted(VALID_THINKING_LEVELS)}")
                 validated[k] = sv
@@ -264,8 +265,8 @@ class Database:
                 raise ValueError("max_thinking_tokens must be >= 0")
             if merged["max_concurrent"] < 1:
                 raise ValueError("max_concurrent must be >= 1")
-            merged["default_thinking_level"] = merged["default_thinking_level"].strip().lower()
-            merged["max_thinking_level"] = merged["max_thinking_level"].strip().lower()
+            merged["default_thinking_level"] = normalize_thinking_level(merged["default_thinking_level"]) or ""
+            merged["max_thinking_level"] = normalize_thinking_level(merged["max_thinking_level"]) or ""
             if merged["default_thinking_level"] not in VALID_THINKING_LEVELS:
                 raise ValueError(f"default_thinking_level must be one of {sorted(VALID_THINKING_LEVELS)}")
             if merged["max_thinking_level"] not in VALID_THINKING_LEVELS:
@@ -1186,7 +1187,11 @@ class Database:
             by_thinking_rows = await conn.fetch(
                 """
                 SELECT
-                    COALESCE(NULLIF(thinking_applied, ''), 'default') AS mode,
+                    CASE
+                        WHEN thinking_applied IN ('off', 'none') THEN 'none'
+                        WHEN NULLIF(thinking_applied, '') IS NULL THEN 'default'
+                        ELSE thinking_applied
+                    END AS mode,
                     COUNT(*)::bigint AS requests,
                     COALESCE(AVG(prompt_tokens), 0)::float AS avg_prompt_tokens,
                     COALESCE(AVG(completion_tokens), 0)::float AS avg_completion_tokens,

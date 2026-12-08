@@ -298,8 +298,15 @@ async def handle_chat_completions(request: Request, state: GatewayState):
     default_pid = str(runtime_settings.get("default_profile_id") or "qwen4-assistant")
     profile = enabled_profiles.get(requested_model)
     if profile is None:
-        # Fallback alias matching (e.g. qwen4 / qwen4-35b-a3b / default -> default profile)
-        if not requested_model or requested_model in ("default", "qwen4", "qwen4-35b-a3b", "eke-hive"):
+        # Fallback alias matching (including legacy profile aliases -> default profile)
+        if not requested_model or requested_model in (
+            "default",
+            "qwen4",
+            "qwen4-35b-a3b",
+            "eke-hive",
+            "qwen4-summary",
+            "qwen4-dev",
+        ):
             profile = enabled_profiles.get(default_pid) or next(iter(enabled_profiles.values()))
         else:
             msg = f"Unknown or disabled model/profile '{requested_model}'. Available: {', '.join(sorted(enabled_profiles))}"

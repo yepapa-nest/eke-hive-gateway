@@ -91,6 +91,34 @@ def test_policy_clamping_and_credit_math():
     assert eff.transformed_body["priority"] == 0
     assert "hanja_filter" not in eff.transformed_body
 
+    # 1b) none / off / low / medium canonicalization
+    eff_none, err_none = apply_request_policy(
+        {"model": "qwen4-assistant", "messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "off"},
+        profile,
+        rs,
+        {},
+        available_credits=30_000_000,
+        quota_credits=30_000_000,
+    )
+    assert err_none is None and eff_none is not None
+    assert eff_none.thinking_applied == "none"
+    assert eff_none.transformed_body["reasoning_effort"] == "none"
+    assert eff_none.transformed_body["chat_template_kwargs"]["enable_thinking"] is False
+    assert eff_none.effective_max_thinking_tokens == 0
+
+    eff_low, err_low = apply_request_policy(
+        {"model": "qwen4-assistant", "messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "low"},
+        profile,
+        rs,
+        {},
+        available_credits=30_000_000,
+        quota_credits=30_000_000,
+    )
+    assert err_low is None and eff_low is not None
+    assert eff_low.thinking_applied == "low"
+    assert eff_low.transformed_body["reasoning_effort"] == "low"
+    assert eff_low.transformed_body["chat_template_kwargs"]["enable_thinking"] is True
+
     # Profile with hanja_filter=False explicitly passes hanja_filter=False
     dev_profile = {**profile, "profile_id": "qwen4-dev", "hanja_filter": False}
     eff_dev, err_dev = apply_request_policy(body, dev_profile, rs, {}, available_credits=30_000_000, quota_credits=30_000_000)
@@ -405,7 +433,13 @@ async def test_end_to_end_gateway_flow(tmp_path):
                 found = (await client.get(f"/admin/api/identities?q={dev_id}", headers=admin_hdrs)).json()
                 assert found["total"] == 1 and found["items"][0]["account_id"] == created_account_id
 
-                # 8b) Verify operational overview analytics & concurrency capture
+                # 8b) Verify /v1/models advertises reasoning_efforts (none/low/high) and overview analytics
+                m_resp = await client.get("/v1/models", headers={"Authorization": f"Bearer {api_key}"})
+                assert m_resp.status_code == 200
+                m_items = m_resp.json()["data"]
+                q4 = next(x for x in m_items if x["id"] == "qwen4-assistant")
+                assert q4["metadata"]["reasoning_efforts"] == ["none", "low", "high"]
+
                 ov_resp = await client.get("/admin/api/overview?hours=24", headers=admin_hdrs)
                 assert ov_resp.status_code == 200
                 ov = ov_resp.json()

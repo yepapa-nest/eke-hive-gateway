@@ -192,7 +192,7 @@ DEFAULT_RUNTIME_SETTINGS: dict[str, Any] = {
     "max_keys_per_device": 5,
     "max_devices_per_account": 10,
     "max_context_length": 262_144,         # 256K global ceiling
-    "max_thinking_level": "high",          # off | low | medium | high | xhigh (requests above are clamped to this)
+    "max_thinking_level": "high",          # none | low | high | xhigh (requests above are clamped to this)
     "default_profile_id": "qwen4-assistant",
     "credit_rates": {
         "uncached_input": 1.0,
@@ -211,7 +211,7 @@ DEFAULT_RUNTIME_SETTINGS: dict[str, Any] = {
 DEFAULT_PROFILES: list[dict[str, Any]] = [
     {
         "profile_id": "qwen4-assistant",
-        "display_name": "Qwen4 Assistant (Chat / Tools / Browser)",
+        "display_name": "Qwen4 Assistant",
         "upstream_model": "qwen4-35b-a3b",
         "max_context_length": 262_144,
         "max_tokens": 32_768,
@@ -221,34 +221,6 @@ DEFAULT_PROFILES: list[dict[str, Any]] = [
         "priority": 0,
         "hanja_filter": True,
         "max_concurrent": 10,
-        "enabled": True,
-    },
-    {
-        "profile_id": "qwen4-summary",
-        "display_name": "Qwen4 Summary (Background / Digest)",
-        "upstream_model": "qwen4-35b-a3b",
-        "max_context_length": 131_072,
-        "max_tokens": 32_768,
-        "max_thinking_tokens": 16_384,
-        "default_thinking_level": "off",
-        "max_thinking_level": "low",
-        "priority": 1,
-        "hanja_filter": True,
-        "max_concurrent": 6,
-        "enabled": True,
-    },
-    {
-        "profile_id": "qwen4-dev",
-        "display_name": "Qwen4 Dev (Coding / Mini-Apps)",
-        "upstream_model": "qwen4-35b-a3b",
-        "max_context_length": 262_144,
-        "max_tokens": 32_768,
-        "max_thinking_tokens": 16_384,
-        "default_thinking_level": "high",
-        "max_thinking_level": "high",
-        "priority": 1,
-        "hanja_filter": False,
-        "max_concurrent": 2,
         "enabled": True,
     },
 ]

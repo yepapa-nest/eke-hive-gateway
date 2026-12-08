@@ -6,47 +6,43 @@ from dataclasses import dataclass
 from typing import Any
 
 THINKING_LEVELS: dict[str, int] = {
-    "off": 0,
     "none": 0,
+    "off": 0,
     "low": 1,
     "medium": 2,
-    "high": 3,
-    "xhigh": 4,
-    "max": 5,
+    "high": 2,
+    "xhigh": 3,
+    "max": 3,
 }
 CANONICAL_LEVEL_BY_RANK: dict[int, str] = {
-    0: "off",
+    0: "none",
     1: "low",
-    2: "medium",
-    3: "high",
-    4: "xhigh",
+    2: "high",
+    3: "xhigh",
 }
+SUPPORTED_THINKING_ORDER: tuple[str, ...] = ("none", "low", "high", "xhigh")
 
 
 def normalize_thinking_level(raw: Any) -> str | None:
     if raw is None:
         return None
     if isinstance(raw, bool):
-        return "high" if raw else "off"
+        return "high" if raw else "none"
     if isinstance(raw, (int, float)):
         val = int(raw)
         if val <= 0:
-            return "off"
-        if val <= 25:
+            return "none"
+        if val <= 33:
             return "low"
-        if val <= 55:
-            return "medium"
         if val <= 85:
             return "high"
         return "xhigh"
     s = str(raw).strip().lower()
-    if s in ("off", "none", "false", "0", "disabled"):
-        return "off"
+    if s in ("none", "off", "false", "0", "disabled"):
+        return "none"
     if s in ("low", "minimal"):
         return "low"
-    if s in ("medium", "med", "mid"):
-        return "medium"
-    if s in ("high",):
+    if s in ("medium", "med", "mid", "high"):
         return "high"
     if s in ("xhigh", "very_high", "max", "ultra", "100"):
         return "xhigh"
@@ -54,7 +50,8 @@ def normalize_thinking_level(raw: Any) -> str | None:
 
 
 def level_rank(level: str) -> int:
-    return THINKING_LEVELS.get((level or "high").strip().lower(), 3)
+    norm = normalize_thinking_level(level) or "high"
+    return THINKING_LEVELS.get(norm, 2)
 
 
 def min_thinking_level(*levels: str | None) -> str:
@@ -64,6 +61,11 @@ def min_thinking_level(*levels: str | None) -> str:
         return "high"
     best_rank = min(level_rank(x) for x in valid)
     return CANONICAL_LEVEL_BY_RANK.get(best_rank, "high")
+
+
+def allowed_thinking_levels(max_level: str | None) -> list[str]:
+    cap = level_rank(max_level or "high")
+    return [lv for lv in SUPPORTED_THINKING_ORDER if level_rank(lv) <= cap]
 
 
 def extract_requested_thinking(body: dict[str, Any]) -> str | None:
@@ -95,7 +97,7 @@ def extract_requested_thinking(body: dict[str, Any]) -> str | None:
         if isinstance(t, dict):
             ttype = str(t.get("type", "")).lower()
             if ttype == "disabled":
-                return "off"
+                return "none"
             if ttype == "enabled":
                 return "high"
         else:
@@ -320,7 +322,7 @@ def apply_request_policy(
     req_think_cap = raw_body.get("max_thinking_tokens")
     if req_think_cap is None:
         req_think_cap = raw_body.get("thinking_token_budget")
-    if applied_lv == "off":
+    if applied_lv == "none":
         effective_think_tok = 0
     elif req_think_cap is not None:
         try:
@@ -347,7 +349,7 @@ def apply_request_policy(
     ctk = dict(out.get("chat_template_kwargs")) if isinstance(out.get("chat_template_kwargs"), dict) else {}
     ctk.pop("reasoning_effort", None)
     ctk.pop("thinking", None)
-    if applied_lv == "off":
+    if applied_lv == "none":
         out["reasoning_effort"] = "none"
         ctk["enable_thinking"] = False
         out.pop("max_thinking_tokens", None)

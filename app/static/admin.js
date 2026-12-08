@@ -582,7 +582,7 @@
 
     const modeBadge = (m) => {
       if (m === "xhigh" || m === "high") return `<span class="badge badge-warn">${esc(m)}</span>`;
-      if (m === "off") return `<span class="badge badge-neutral">${esc(m)}</span>`;
+      if (m === "none" || m === "off") return `<span class="badge badge-neutral">${esc(m)}</span>`;
       return `<span class="badge badge-info">${esc(m)}</span>`;
     };
 
@@ -820,8 +820,9 @@
     $("pol-issue-enabled").checked = rs.key_issue_enabled !== false;
     $("pol-require-google").checked = !!rs.require_google_id;
 
+    const normLv = (v) => (v === "off" ? "none" : v === "medium" ? "high" : v || "high");
     $("pol-max-ctx").value = rs.max_context_length ?? 262144;
-    $("pol-max-thinking").value = rs.max_thinking_level || "high";
+    $("pol-max-thinking").value = normLv(rs.max_thinking_level);
     $("pol-max-conc").value = conc.max_concurrent_requests ?? 10;
     $("pol-max-active-ctx").value = conc.max_active_ctx_tokens ?? 280000;
     $("pol-per-key-conc").value = conc.per_key_concurrency ?? 2;
@@ -831,7 +832,7 @@
     $("pol-rate-cached").value = rates.cached_input ?? 0.0;
     $("pol-rate-out").value = rates.output ?? 1.0;
 
-    const lvOpts = (sel) => ["off", "low", "medium", "high", "xhigh"].map((v) => `<option value="${v}" ${v === sel ? "selected" : ""}>${v}</option>`).join("");
+    const lvOpts = (sel) => ["none", "low", "high", "xhigh"].map((v) => `<option value="${v}" ${v === normLv(sel) ? "selected" : ""}>${v}</option>`).join("");
     $("profiles-edit-body").innerHTML = (data.profiles || []).map((p) => `
       <tr data-pid="${esc(p.profile_id)}">
         <td class="mono" style="font-weight:600;">${esc(p.profile_id)}</td>
@@ -1015,7 +1016,7 @@
             <label>Override Max Thinking Level</label>
             <select id="drw-ov-lv">
               <option value="">(Use Policy)</option>
-              ${["off", "low", "medium", "high", "xhigh"].map((v) => `<option value="${v}" ${ov.max_thinking_level === v ? "selected" : ""}>${v}</option>`).join("")}
+              ${["none", "low", "high", "xhigh"].map((v) => `<option value="${v}" ${(ov.max_thinking_level === "off" ? "none" : ov.max_thinking_level === "medium" ? "high" : ov.max_thinking_level) === v ? "selected" : ""}>${v}</option>`).join("")}
             </select>
           </div>
           <div class="field">

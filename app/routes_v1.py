@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from app.audit_log import log_event
+from app.policy import allowed_thinking_levels, min_thinking_level, normalize_thinking_level
 from app.proxy import GatewayState, authenticate_api_key, handle_chat_completions
 from app.security import extract_client_ip, verify_google_id_token, verify_issue_hmac
 
@@ -37,24 +38,31 @@ async def list_models(request: Request):
         return JSONResponse(status_code=exc.status_code, content=exc.detail)
 
     profiles = await state.get_profiles()
+    runtime_settings = await state.get_runtime_settings()
+    global_max_lv = normalize_thinking_level(runtime_settings.get("max_thinking_level")) or "high"
     now = int(time.time())
-    data = [
-        {
-            "id": p["profile_id"],
-            "object": "model",
-            "created": now,
-            "owned_by": "eke-hive-gateway",
-            "metadata": {
-                "display_name": p["display_name"],
-                "max_context_length": p["max_context_length"],
-                "max_tokens": p["max_tokens"],
-                "default_thinking_level": p["default_thinking_level"],
-                "max_thinking_level": p["max_thinking_level"],
-            },
-        }
-        for p in profiles
-        if p.get("enabled")
-    ]
+    data = []
+    for p in profiles:
+        if not p.get("enabled"):
+            continue
+        eff_max_lv = min_thinking_level(global_max_lv, p.get("max_thinking_level"))
+        eff_def_lv = min_thinking_level(p.get("default_thinking_level"), eff_max_lv)
+        data.append(
+            {
+                "id": p["profile_id"],
+                "object": "model",
+                "created": now,
+                "owned_by": "eke-hive-gateway",
+                "metadata": {
+                    "display_name": p["display_name"],
+                    "max_context_length": p["max_context_length"],
+                    "max_tokens": p["max_tokens"],
+                    "default_thinking_level": eff_def_lv,
+                    "max_thinking_level": eff_max_lv,
+                    "reasoning_efforts": allowed_thinking_levels(eff_max_lv),
+                },
+            }
+        )
     return {"object": "list", "data": data}
 
 
@@ -165,12 +173,14 @@ async def issue_key(request: Request):
         http_status=200,
     )
 
+    max_think_lv = normalize_thinking_level(runtime_settings.get("max_thinking_level")) or "high"
     return {
         **issued,
         "base_url": f"{settings.gateway_public_url.rstrip('/')}/v1",
         "limits": {
             "max_context_length": runtime_settings.get("max_context_length", 262_144),
-            "max_thinking_level": runtime_settings.get("max_thinking_level", "high"),
+            "max_thinking_level": max_think_lv,
+            "reasoning_efforts": allowed_thinking_levels(max_think_lv),
             "credit_rates": runtime_settings.get("credit_rates"),
         },
     }
@@ -187,6 +197,10 @@ async def get_me(request: Request):
     runtime_settings = await state.get_runtime_settings()
     tickets = await state.db.list_account_tickets(key_ctx["account_id"])
     remaining = max(0, key_ctx["quota_credits"] - key_ctx["used_credits"] - key_ctx["reserved_credits"])
+    acct_max_lv = min_thinking_level(
+        runtime_settings.get("max_thinking_level", "high"),
+        (key_ctx.get("override_json") or {}).get("max_thinking_level"),
+    )
     return {
         "account_id": key_ctx["account_id"],
         "auth_provider": key_ctx["auth_provider"],
@@ -206,8 +220,8 @@ async def get_me(request: Request):
                 int(runtime_settings.get("max_context_length", 262_144)),
                 int((key_ctx.get("override_json") or {}).get("max_context_length") or 999_999_999),
             ),
-            "max_thinking_level": (key_ctx.get("override_json") or {}).get("max_thinking_level")
-            or runtime_settings.get("max_thinking_level", "high"),
+            "max_thinking_level": acct_max_lv,
+            "reasoning_efforts": allowed_thinking_levels(acct_max_lv),
         },
         "tickets": [t for t in tickets if t["status"] == "available"],
         "reset_at": key_ctx["reset_at"],

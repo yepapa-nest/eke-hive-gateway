@@ -69,7 +69,7 @@ Startup validation fails fast if `IDENTITY_PEPPER`, `KEY_ISSUE_HMAC_SECRET` (whe
 .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8098 --workers 1
 ```
 
-On startup, the gateway automatically creates all PostgreSQL tables and seeds default runtime settings, profiles (`qwen4-assistant`, `qwen4-summary`, `qwen4-dev`), and the default worker entry.
+On startup, the gateway automatically creates all PostgreSQL tables and seeds default runtime settings, the default inference profile (`qwen4-assistant`, supporting `none` / `low` / `high` reasoning efforts), and the default worker entry.
 
 Sample production deployment templates are provided in [`deploy/eke-hive-gateway.service.example`](deploy/eke-hive-gateway.service.example) and [`deploy/nginx.example.conf`](deploy/nginx.example.conf).
 
