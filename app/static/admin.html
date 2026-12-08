@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Eke Hive Gateway — Operations Console</title>
-  <link rel="stylesheet" href="/admin/static/admin.css?v=3" />
+  <link rel="stylesheet" href="/admin/static/admin.css?v=4" />
 </head>
 <body>
   <div class="shell">
@@ -86,6 +86,13 @@
           <div class="kpi-card"><div class="kpi-label">Active Identities</div><div class="kpi-value" id="kpi-accts">0</div><div class="kpi-sub" id="kpi-accts-sub">—</div></div>
         </div>
 
+        <div class="kpi-grid-4" id="kpi-perf-grid">
+          <div class="kpi-card"><div class="kpi-label">Avg Decode Speed</div><div class="kpi-value" id="kpi-decode-tps">0 tok/s</div><div class="kpi-sub" id="kpi-decode-tps-sub">—</div></div>
+          <div class="kpi-card"><div class="kpi-label">Avg Prefill Speed</div><div class="kpi-value" id="kpi-prefill-tps">0 tok/s</div><div class="kpi-sub" id="kpi-prefill-tps-sub">—</div></div>
+          <div class="kpi-card"><div class="kpi-label">Avg Input / Req</div><div class="kpi-value" id="kpi-avg-in">0 tok</div><div class="kpi-sub" id="kpi-avg-in-sub">—</div></div>
+          <div class="kpi-card"><div class="kpi-label">Avg Output / Req</div><div class="kpi-value" id="kpi-avg-out">0 tok</div><div class="kpi-sub" id="kpi-avg-out-sub">—</div></div>
+        </div>
+
         <div class="grid-2">
           <div class="panel">
             <div class="panel-head">
@@ -127,10 +134,12 @@
                   <th>Profile</th>
                   <th class="num">Requests</th>
                   <th class="num">Prompt Tokens</th>
-                  <th class="num">Cached Tokens</th>
+                  <th class="num">Cache Hit</th>
                   <th class="num">Output Tokens</th>
+                  <th class="num">Avg In / Out</th>
+                  <th class="num">Decode (tok/s)</th>
+                  <th class="num">TTFT (Avg / P95)</th>
                   <th class="num">Credits</th>
-                  <th class="num">Avg TTFT</th>
                 </tr>
               </thead>
               <tbody id="profile-stats-body"></tbody>
@@ -482,6 +491,6 @@
     </div>
   </div>
 
-  <script src="/admin/static/admin.js?v=3"></script>
+  <script src="/admin/static/admin.js?v=4"></script>
 </body>
 </html>

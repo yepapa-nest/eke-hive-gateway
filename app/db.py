@@ -975,9 +975,27 @@ class Database:
                     COALESCE(SUM(cached_tokens), 0)::bigint AS cached_tokens,
                     COALESCE(SUM(completion_tokens), 0)::bigint AS completion_tokens,
                     COALESCE(SUM(credits_charged), 0)::bigint AS credits_charged,
+                    COALESCE(AVG(prompt_tokens) FILTER (WHERE status = 'ok'), 0)::float AS avg_prompt_tokens,
+                    COALESCE(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY prompt_tokens) FILTER (WHERE status = 'ok'), 0)::float AS p50_prompt_tokens,
+                    COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY prompt_tokens) FILTER (WHERE status = 'ok'), 0)::float AS p95_prompt_tokens,
+                    COALESCE(AVG(GREATEST(prompt_tokens - cached_tokens, 0)) FILTER (WHERE status = 'ok'), 0)::float AS avg_uncached_input_tokens,
+                    COALESCE(AVG(completion_tokens) FILTER (WHERE status = 'ok'), 0)::float AS avg_completion_tokens,
+                    COALESCE(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY completion_tokens) FILTER (WHERE status = 'ok'), 0)::float AS p50_completion_tokens,
+                    COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY completion_tokens) FILTER (WHERE status = 'ok'), 0)::float AS p95_completion_tokens,
+                    COALESCE(MAX(completion_tokens) FILTER (WHERE status = 'ok'), 0)::bigint AS max_completion_tokens,
                     COALESCE(AVG(ttft_ms) FILTER (WHERE status = 'ok' AND ttft_ms > 0), 0)::float AS avg_ttft_ms,
+                    COALESCE(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE status = 'ok' AND ttft_ms > 0), 0)::float AS p50_ttft_ms,
                     COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE status = 'ok' AND ttft_ms > 0), 0)::float AS p95_ttft_ms,
-                    COALESCE(AVG(latency_ms) FILTER (WHERE status = 'ok' AND latency_ms > 0), 0)::float AS avg_latency_ms
+                    COALESCE(AVG(latency_ms) FILTER (WHERE status = 'ok' AND latency_ms > 0), 0)::float AS avg_latency_ms,
+                    COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY latency_ms) FILTER (WHERE status = 'ok' AND latency_ms > 0), 0)::float AS p95_latency_ms,
+                    COALESCE(SUM(completion_tokens) FILTER (WHERE status = 'ok' AND completion_tokens > 0 AND latency_ms > ttft_ms), 0)::bigint AS dec_tokens_sum,
+                    COALESCE(SUM(latency_ms - ttft_ms) FILTER (WHERE status = 'ok' AND completion_tokens > 0 AND latency_ms > ttft_ms), 0)::bigint AS dec_ms_sum,
+                    COALESCE(SUM(completion_tokens) FILTER (WHERE status = 'ok' AND completion_tokens > 0 AND latency_ms > 0), 0)::bigint AS e2e_tokens_sum,
+                    COALESCE(SUM(latency_ms) FILTER (WHERE status = 'ok' AND completion_tokens > 0 AND latency_ms > 0), 0)::bigint AS e2e_ms_sum,
+                    COALESCE(SUM(GREATEST(prompt_tokens - cached_tokens, 0)) FILTER (WHERE status = 'ok' AND ttft_ms > 0 AND prompt_tokens > cached_tokens), 0)::bigint AS pf_tokens_sum,
+                    COALESCE(SUM(ttft_ms) FILTER (WHERE status = 'ok' AND ttft_ms > 0 AND prompt_tokens > cached_tokens), 0)::bigint AS pf_ms_sum,
+                    COALESCE(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY completion_tokens::float / ((latency_ms - ttft_ms)::float / 1000.0)) FILTER (WHERE status = 'ok' AND completion_tokens >= 16 AND latency_ms > ttft_ms), 0)::float AS p50_decode_tps,
+                    COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY completion_tokens::float / ((latency_ms - ttft_ms)::float / 1000.0)) FILTER (WHERE status = 'ok' AND completion_tokens >= 16 AND latency_ms > ttft_ms), 0)::float AS p95_decode_tps
                 FROM usage_ledger
                 WHERE created_at >= NOW() - make_interval(hours => $1)
                 """,
@@ -1016,11 +1034,18 @@ class Database:
                 SELECT
                     profile_id,
                     COUNT(*)::bigint AS requests,
+                    COUNT(*) FILTER (WHERE status = 'ok')::bigint AS ok_requests,
                     COALESCE(SUM(prompt_tokens), 0)::bigint AS prompt_tokens,
                     COALESCE(SUM(cached_tokens), 0)::bigint AS cached_tokens,
                     COALESCE(SUM(completion_tokens), 0)::bigint AS completion_tokens,
                     COALESCE(SUM(credits_charged), 0)::bigint AS credits,
-                    COALESCE(AVG(ttft_ms) FILTER (WHERE status = 'ok' AND ttft_ms > 0), 0)::float AS avg_ttft_ms
+                    COALESCE(AVG(prompt_tokens) FILTER (WHERE status = 'ok'), 0)::float AS avg_prompt_tokens,
+                    COALESCE(AVG(completion_tokens) FILTER (WHERE status = 'ok'), 0)::float AS avg_completion_tokens,
+                    COALESCE(AVG(ttft_ms) FILTER (WHERE status = 'ok' AND ttft_ms > 0), 0)::float AS avg_ttft_ms,
+                    COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE status = 'ok' AND ttft_ms > 0), 0)::float AS p95_ttft_ms,
+                    COALESCE(AVG(latency_ms) FILTER (WHERE status = 'ok' AND latency_ms > 0), 0)::float AS avg_latency_ms,
+                    COALESCE(SUM(completion_tokens) FILTER (WHERE status = 'ok' AND completion_tokens > 0 AND latency_ms > ttft_ms), 0)::bigint AS dec_tokens_sum,
+                    COALESCE(SUM(latency_ms - ttft_ms) FILTER (WHERE status = 'ok' AND completion_tokens > 0 AND latency_ms > ttft_ms), 0)::bigint AS dec_ms_sum
                 FROM usage_ledger
                 WHERE created_at >= NOW() - make_interval(hours => $1)
                 GROUP BY profile_id
@@ -1029,14 +1054,24 @@ class Database:
                 hours,
             )
 
+        tot_req = int(summary["total_requests"])
+        ok_req = int(summary["ok_requests"])
         p_tok = int(summary["prompt_tokens"])
         c_tok = int(summary["cached_tokens"])
         cache_hit_pct = round((c_tok / p_tok) * 100.0, 2) if p_tok > 0 else 0.0
+        success_rate_pct = round((ok_req / tot_req) * 100.0, 2) if tot_req > 0 else 0.0
+        dec_ms = int(summary["dec_ms_sum"])
+        avg_decode_tps = round(int(summary["dec_tokens_sum"]) / (dec_ms / 1000.0), 1) if dec_ms > 0 else 0.0
+        e2e_ms = int(summary["e2e_ms_sum"])
+        avg_e2e_tps = round(int(summary["e2e_tokens_sum"]) / (e2e_ms / 1000.0), 1) if e2e_ms > 0 else 0.0
+        pf_ms = int(summary["pf_ms_sum"])
+        avg_prefill_tps = round(int(summary["pf_tokens_sum"]) / (pf_ms / 1000.0), 1) if pf_ms > 0 else 0.0
         return {
             "window_hours": hours,
             "summary": {
-                "total_requests": int(summary["total_requests"]),
-                "ok_requests": int(summary["ok_requests"]),
+                "total_requests": tot_req,
+                "ok_requests": ok_req,
+                "success_rate_pct": success_rate_pct,
                 "cancelled_requests": int(summary["cancelled_requests"]),
                 "quota_rejected": int(summary["quota_rejected"]),
                 "rate_limited": int(summary["rate_limited"]),
@@ -1047,9 +1082,24 @@ class Database:
                 "completion_tokens": int(summary["completion_tokens"]),
                 "credits_charged": int(summary["credits_charged"]),
                 "cache_hit_pct": cache_hit_pct,
+                "avg_prompt_tokens": round(float(summary["avg_prompt_tokens"]), 1),
+                "p50_prompt_tokens": round(float(summary["p50_prompt_tokens"]), 1),
+                "p95_prompt_tokens": round(float(summary["p95_prompt_tokens"]), 1),
+                "avg_uncached_input_tokens": round(float(summary["avg_uncached_input_tokens"]), 1),
+                "avg_completion_tokens": round(float(summary["avg_completion_tokens"]), 1),
+                "p50_completion_tokens": round(float(summary["p50_completion_tokens"]), 1),
+                "p95_completion_tokens": round(float(summary["p95_completion_tokens"]), 1),
+                "max_completion_tokens": int(summary["max_completion_tokens"]),
                 "avg_ttft_ms": round(float(summary["avg_ttft_ms"]), 1),
+                "p50_ttft_ms": round(float(summary["p50_ttft_ms"]), 1),
                 "p95_ttft_ms": round(float(summary["p95_ttft_ms"]), 1),
                 "avg_latency_ms": round(float(summary["avg_latency_ms"]), 1),
+                "p95_latency_ms": round(float(summary["p95_latency_ms"]), 1),
+                "avg_decode_tps": avg_decode_tps,
+                "p50_decode_tps": round(float(summary["p50_decode_tps"]), 1),
+                "p95_decode_tps": round(float(summary["p95_decode_tps"]), 1),
+                "avg_e2e_tps": avg_e2e_tps,
+                "avg_prefill_tps": avg_prefill_tps,
             },
             "inventory": {
                 "total_accounts": int(counts["total_accounts"]),
@@ -1074,11 +1124,18 @@ class Database:
                 {
                     "profile_id": r["profile_id"],
                     "requests": int(r["requests"]),
+                    "ok_requests": int(r["ok_requests"]),
                     "prompt_tokens": int(r["prompt_tokens"]),
                     "cached_tokens": int(r["cached_tokens"]),
+                    "cache_hit_pct": round((int(r["cached_tokens"]) / int(r["prompt_tokens"])) * 100.0, 1) if int(r["prompt_tokens"]) > 0 else 0.0,
                     "completion_tokens": int(r["completion_tokens"]),
                     "credits": int(r["credits"]),
+                    "avg_prompt_tokens": round(float(r["avg_prompt_tokens"]), 1),
+                    "avg_completion_tokens": round(float(r["avg_completion_tokens"]), 1),
                     "avg_ttft_ms": round(float(r["avg_ttft_ms"]), 1),
+                    "p95_ttft_ms": round(float(r["p95_ttft_ms"]), 1),
+                    "avg_latency_ms": round(float(r["avg_latency_ms"]), 1),
+                    "avg_decode_tps": round(int(r["dec_tokens_sum"]) / (int(r["dec_ms_sum"]) / 1000.0), 1) if int(r["dec_ms_sum"]) > 0 else 0.0,
                 }
                 for r in by_profile_rows
             ],

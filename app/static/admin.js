@@ -353,7 +353,7 @@
     $("live-ctx-pill").textContent = `Active Ctx: ${fmtCompact(live.total_active_ctx_tokens)} / ${fmtCompact(live.max_active_ctx_tokens)}`;
 
     $("kpi-reqs").textContent = fmtNum(s.total_requests);
-    $("kpi-reqs-sub").textContent = `ok ${fmtNum(s.ok_requests)} · 402 ${fmtNum(s.quota_rejected)} · 429 ${fmtNum(s.rate_limited)} · err ${fmtNum(s.error_requests)}`;
+    $("kpi-reqs-sub").textContent = `ok ${fmtNum(s.ok_requests)} (${s.success_rate_pct ?? 0}%) · 402 ${fmtNum(s.quota_rejected)} · 429 ${fmtNum(s.rate_limited)} · err ${fmtNum(s.error_requests)}`;
     $("kpi-credits").textContent = fmtCompact(s.credits_charged);
     $("kpi-credits-sub").textContent = `rates in:${rates.uncached_input ?? 1} / cache:${rates.cached_input ?? 0} / out:${rates.output ?? 1}`;
     $("kpi-cache").textContent = `${s.cache_hit_pct}%`;
@@ -361,9 +361,18 @@
     $("kpi-out").textContent = fmtCompact(s.completion_tokens);
     $("kpi-out-sub").textContent = `${fmtCompact(s.uncached_input_tokens)} uncached input`;
     $("kpi-ttft").textContent = `${Math.round(s.avg_ttft_ms)} ms`;
-    $("kpi-ttft-sub").textContent = `p95 ${Math.round(s.p95_ttft_ms)} ms · total avg ${Math.round(s.avg_latency_ms)} ms`;
+    $("kpi-ttft-sub").textContent = `p50 ${Math.round(s.p50_ttft_ms ?? 0)} · p95 ${Math.round(s.p95_ttft_ms)} ms · lat avg ${Math.round(s.avg_latency_ms)} / p95 ${Math.round(s.p95_latency_ms ?? 0)} ms`;
     $("kpi-accts").textContent = fmtNum(inv.active_accounts);
     $("kpi-accts-sub").textContent = `${fmtNum(inv.total_accounts)} total · ${fmtNum(inv.active_devices)} devices · ${fmtNum(inv.active_keys)} keys`;
+
+    $("kpi-decode-tps").textContent = `${(s.avg_decode_tps ?? 0).toFixed(1)} tok/s`;
+    $("kpi-decode-tps-sub").textContent = `p50 ${(s.p50_decode_tps ?? 0).toFixed(1)} · p95 ${(s.p95_decode_tps ?? 0).toFixed(1)} · E2E ${(s.avg_e2e_tps ?? 0).toFixed(1)} tok/s`;
+    $("kpi-prefill-tps").textContent = `${fmtCompact(Math.round(s.avg_prefill_tps ?? 0))} tok/s`;
+    $("kpi-prefill-tps-sub").textContent = `uncached in / TTFT · p50 TTFT ${Math.round(s.p50_ttft_ms ?? 0)} ms`;
+    $("kpi-avg-in").textContent = `${fmtNum(Math.round(s.avg_prompt_tokens ?? 0))} tok`;
+    $("kpi-avg-in-sub").textContent = `p50 ${fmtNum(Math.round(s.p50_prompt_tokens ?? 0))} · p95 ${fmtNum(Math.round(s.p95_prompt_tokens ?? 0))} · uncached ${fmtNum(Math.round(s.avg_uncached_input_tokens ?? 0))}`;
+    $("kpi-avg-out").textContent = `${fmtNum(Math.round(s.avg_completion_tokens ?? 0))} tok`;
+    $("kpi-avg-out-sub").textContent = `p50 ${fmtNum(Math.round(s.p50_completion_tokens ?? 0))} · p95 ${fmtNum(Math.round(s.p95_completion_tokens ?? 0))} · max ${fmtNum(s.max_completion_tokens ?? 0)}`;
 
     renderTimeseriesSVG(data.timeseries);
 
@@ -383,12 +392,14 @@
         <td class="mono" style="font-weight:600;">${esc(r.profile_id)}</td>
         <td class="num">${fmtNum(r.requests)}</td>
         <td class="num">${fmtNum(r.prompt_tokens)}</td>
-        <td class="num">${fmtNum(r.cached_tokens)}</td>
+        <td class="num">${(r.cache_hit_pct ?? 0).toFixed(1)}%</td>
         <td class="num">${fmtNum(r.completion_tokens)}</td>
+        <td class="num mono">${fmtNum(Math.round(r.avg_prompt_tokens ?? 0))} / ${fmtNum(Math.round(r.avg_completion_tokens ?? 0))}</td>
+        <td class="num mono">${(r.avg_decode_tps ?? 0).toFixed(1)}</td>
+        <td class="num mono">${Math.round(r.avg_ttft_ms)} / ${Math.round(r.p95_ttft_ms ?? 0)} ms</td>
         <td class="num">${fmtNum(r.credits)}</td>
-        <td class="num">${Math.round(r.avg_ttft_ms)} ms</td>
       </tr>
-    `).join("") || `<tr><td colspan="7" class="muted" style="text-align:center;padding:18px;">No requests in selected window.</td></tr>`;
+    `).join("") || `<tr><td colspan="9" class="muted" style="text-align:center;padding:18px;">No requests in selected window.</td></tr>`;
   }
 
   // ---------- Policy & Profiles ----------
