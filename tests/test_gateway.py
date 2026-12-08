@@ -405,6 +405,23 @@ async def test_end_to_end_gateway_flow(tmp_path):
                 found = (await client.get(f"/admin/api/identities?q={dev_id}", headers=admin_hdrs)).json()
                 assert found["total"] == 1 and found["items"][0]["account_id"] == created_account_id
 
+                # 8b) Verify operational overview analytics & concurrency capture
+                ov_resp = await client.get("/admin/api/overview?hours=24", headers=admin_hdrs)
+                assert ov_resp.status_code == 200
+                ov = ov_resp.json()
+                assert ov["summary"]["peak_concurrency"] >= 1
+                assert isinstance(ov["by_concurrency"], list) and len(ov["by_concurrency"]) >= 1
+                assert isinstance(ov["by_context"], list) and len(ov["by_context"]) >= 1
+                assert isinstance(ov["by_thinking"], list) and len(ov["by_thinking"]) >= 1
+                assert isinstance(ov["error_breakdown"], list)
+                assert ov["timeseries"] and "avg_decode_tps" in ov["timeseries"][0]
+                async with app.state.gw.db.pool.acquire() as conn:
+                    conc_logged = await conn.fetchval(
+                        "SELECT MAX(concurrency_at_start) FROM usage_ledger WHERE account_id = $1",
+                        created_account_id,
+                    )
+                    assert int(conc_logged or 0) >= 1
+
                 # 9) Verify structured JSONL logs and Zero-PII
                 req_log = (tmp_path / "logs" / "requests.jsonl").read_text(encoding="utf-8")
                 err_log = (tmp_path / "logs" / "errors.jsonl").read_text(encoding="utf-8")

@@ -127,7 +127,7 @@ class GatewayState:
             wid = w["worker_id"]
             w_max = int(w.get("max_concurrent", global_max))
             w_ctx_max = min(int(w.get("max_active_ctx", global_ctx_max)), global_ctx_max) if global_ctx_max > 0 else int(w.get("max_active_ctx", 0))
-            ok, reason, _, _ = await self.redis.acquire_slot(
+            ok, reason, cur_w, cur_c = await self.redis.acquire_slot(
                 req_id=req_id,
                 worker_id=wid,
                 profile_id=str(profile["profile_id"]),
@@ -140,7 +140,10 @@ class GatewayState:
                 global_max=global_max,
             )
             if ok:
-                return w, "ok"
+                w_out = dict(w)
+                w_out["_slot_concurrency"] = cur_w
+                w_out["_slot_active_ctx"] = cur_c
+                return w_out, "ok"
             last_reason = reason
             if reason in ("per_key_concurrency", "global_concurrency"):
                 break
@@ -474,6 +477,8 @@ async def handle_chat_completions(request: Request, state: GatewayState):
         return _openai_error(429, slot_reason, msg, "rate_limit_error")
 
     worker_id = str(worker["worker_id"])
+    slot_concurrency = int(worker.get("_slot_concurrency", 0))
+    slot_active_ctx = int(worker.get("_slot_active_ctx", 0))
 
     # 2) Atomic PostgreSQL credit reservation (with TTL-tracked orphan recovery row)
     reserved_ok, remaining_after = await state.db.reserve_credits(
@@ -580,6 +585,8 @@ async def handle_chat_completions(request: Request, state: GatewayState):
             requested_model=requested_model,
             rates=rates,
             t_start=t_start,
+            concurrency_at_start=slot_concurrency,
+            active_ctx_at_start=slot_active_ctx,
         )
 
     return await _handle_stream(
@@ -595,6 +602,8 @@ async def handle_chat_completions(request: Request, state: GatewayState):
         requested_model=requested_model,
         rates=rates,
         t_start=t_start,
+        concurrency_at_start=slot_concurrency,
+        active_ctx_at_start=slot_active_ctx,
     )
 
 
@@ -611,6 +620,8 @@ async def _handle_non_stream(
     requested_model: str,
     rates: dict[str, Any],
     t_start: float,
+    concurrency_at_start: int = 0,
+    active_ctx_at_start: int = 0,
 ) -> JSONResponse:
     prompt_tok = 0
     cached_tok = 0
@@ -666,6 +677,8 @@ async def _handle_non_stream(
             latency_ms=latency_ms,
             error_code=error_code,
             error_message=error_msg,
+            concurrency_at_start=concurrency_at_start,
+            active_ctx_at_start=active_ctx_at_start,
         )
         log_event(
             "chat.done",
@@ -720,6 +733,8 @@ async def _handle_non_stream(
                         latency_ms=latency_ms,
                         error_code="client_cancelled",
                         error_message="Client disconnected before non-stream completion.",
+                        concurrency_at_start=concurrency_at_start,
+                        active_ctx_at_start=active_ctx_at_start,
                     ),
                     timeout=10.0,
                 )
@@ -770,6 +785,8 @@ async def _handle_non_stream(
                         latency_ms=latency_ms,
                         error_code="upstream_unreachable",
                         error_message=err_msg,
+                        concurrency_at_start=concurrency_at_start,
+                        active_ctx_at_start=active_ctx_at_start,
                     ),
                     timeout=10.0,
                 )
@@ -822,6 +839,8 @@ async def _handle_stream(
     requested_model: str,
     rates: dict[str, Any],
     t_start: float,
+    concurrency_at_start: int = 0,
+    active_ctx_at_start: int = 0,
 ):
     stream_ctx = state.http_client.stream("POST", upstream_url, json=eff.transformed_body, headers=upstream_headers)
     try:
@@ -854,6 +873,8 @@ async def _handle_stream(
                         latency_ms=latency_ms,
                         error_code="client_cancelled",
                         error_message="Client disconnected while connecting to upstream worker.",
+                        concurrency_at_start=concurrency_at_start,
+                        active_ctx_at_start=active_ctx_at_start,
                     ),
                     timeout=10.0,
                 )
@@ -911,6 +932,8 @@ async def _handle_stream(
                         latency_ms=latency_ms,
                         error_code="upstream_unreachable",
                         error_message=err_msg,
+                        concurrency_at_start=concurrency_at_start,
+                        active_ctx_at_start=active_ctx_at_start,
                     ),
                     timeout=10.0,
                 )
@@ -988,6 +1011,8 @@ async def _handle_stream(
                         latency_ms=latency_ms,
                         error_code=err_code,
                         error_message=err_msg,
+                        concurrency_at_start=concurrency_at_start,
+                        active_ctx_at_start=active_ctx_at_start,
                     ),
                     timeout=10.0,
                 )
@@ -1130,6 +1155,8 @@ async def _handle_stream(
                             latency_ms=latency_ms,
                             error_code=stream_err_code,
                             error_message=stream_err_msg,
+                            concurrency_at_start=concurrency_at_start,
+                            active_ctx_at_start=active_ctx_at_start,
                         ),
                         timeout=10.0,
                     )

@@ -119,11 +119,15 @@ CREATE TABLE IF NOT EXISTS usage_ledger (
     error_message       TEXT NOT NULL DEFAULT '',
     ttft_ms             INTEGER NOT NULL DEFAULT 0,
     latency_ms          INTEGER NOT NULL DEFAULT 0,
+    concurrency_at_start INTEGER NOT NULL DEFAULT 0,
+    active_ctx_at_start INTEGER NOT NULL DEFAULT 0,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 ALTER TABLE usage_ledger ADD COLUMN IF NOT EXISTS error_code TEXT NOT NULL DEFAULT '';
 ALTER TABLE usage_ledger ADD COLUMN IF NOT EXISTS error_message TEXT NOT NULL DEFAULT '';
+ALTER TABLE usage_ledger ADD COLUMN IF NOT EXISTS concurrency_at_start INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE usage_ledger ADD COLUMN IF NOT EXISTS active_ctx_at_start INTEGER NOT NULL DEFAULT 0;
 
 CREATE INDEX IF NOT EXISTS idx_usage_ledger_created_at ON usage_ledger (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_usage_ledger_account_created ON usage_ledger (account_id, created_at DESC);

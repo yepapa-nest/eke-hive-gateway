@@ -2,6 +2,8 @@
   const state = {
     tab: "overview",
     hours: 24,
+    chartMode: "tokens",
+    lastTimeseries: [],
     timer: null,
     selectedAccount: null,
   };
@@ -179,6 +181,16 @@
   $("btn-refresh").addEventListener("click", () => refreshCurrentTab());
   $("auto-refresh").addEventListener("change", setupAutoRefresh);
 
+  document.querySelectorAll("#ts-mode-selector button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.chartMode = btn.dataset.chartMode || "tokens";
+      document.querySelectorAll("#ts-mode-selector button").forEach((b) => {
+        b.classList.toggle("active", b.dataset.chartMode === state.chartMode);
+      });
+      renderTimeseriesSVG(state.lastTimeseries);
+    });
+  });
+
   function setupAutoRefresh() {
     if (state.timer) clearInterval(state.timer);
     if ($("auto-refresh").checked) {
@@ -205,15 +217,243 @@
     } catch (_) {}
   }
 
+  function fmtDurationMs(ms) {
+    const v = Number(ms || 0);
+    if (v >= 10000) return `${(v / 1000).toFixed(1)}s`;
+    if (v >= 1000) return `${(v / 1000).toFixed(2)}s`;
+    return `${Math.round(v)}ms`;
+  }
+
+  function ttftHeatClass(p95Ms, avgMs) {
+    const ref = Number(p95Ms || avgMs || 0);
+    if (ref <= 0) return "heat-neutral";
+    if (ref >= 5000) return "heat-risk";
+    if (ref >= 2000) return "heat-warn";
+    return "heat-ok";
+  }
+
+  function renderHealthRadar(data) {
+    const el = $("health-radar");
+    if (!el) return;
+    const s = data.summary || {};
+    const live = data.live || {};
+    const workers = live.workers || [];
+    const byConc = data.by_concurrency || [];
+
+    const risks = [];
+    const watches = [];
+    const goods = [];
+
+    if (!live.db_ok) risks.push("PostgreSQL unreachable");
+    if (!live.redis_ok) risks.push("Redis unreachable");
+
+    const enabledWorkers = workers.filter((w) => w.enabled);
+    const healthyWorkers = enabledWorkers.filter((w) => w.telemetry && w.telemetry.healthy === true);
+    if (enabledWorkers.length === 0) {
+      risks.push("No enabled GPU workers");
+    } else if (healthyWorkers.length < enabledWorkers.length) {
+      risks.push(`Worker offline (${healthyWorkers.length}/${enabledWorkers.length} ready)`);
+    } else {
+      goods.push(`Workers ${healthyWorkers.length}/${enabledWorkers.length} ready`);
+    }
+
+    enabledWorkers.forEach((w) => {
+      const tel = w.telemetry || {};
+      if (tel.healthy && tel.vram_total_mib > 0) {
+        const freeMib = Number(tel.vram_free_mib ?? Math.max(0, tel.vram_total_mib - (tel.vram_used_mib || 0)));
+        const usedPct = Math.round(((tel.vram_used_mib || 0) / tel.vram_total_mib) * 100);
+        if (freeMib < 2048 || usedPct >= 95) {
+          risks.push(`${w.worker_id} VRAM critical (${(freeMib / 1024).toFixed(1)} GiB free)`);
+        } else if (freeMib < 4096) {
+          watches.push(`${w.worker_id} VRAM tight (${(freeMib / 1024).toFixed(1)} GiB free)`);
+        }
+      }
+      if (tel.healthy && tel.experts_total > 0 && tel.experts_resident < tel.experts_total) {
+        watches.push(`${w.worker_id} partial residency (${fmtNum(tel.experts_resident)}/${fmtNum(tel.experts_total)})`);
+      }
+    });
+
+    const maxConc = Math.max(1, Number(live.max_concurrent_requests || 10));
+    const maxCtx = Math.max(1, Number(live.max_active_ctx_tokens || 280000));
+    const liveConcPct = Math.round(((live.global_inflight || 0) / maxConc) * 100);
+    const liveCtxPct = Math.round(((live.total_active_ctx_tokens || 0) / maxCtx) * 100);
+    if (liveConcPct >= 90) risks.push(`Live concurrency saturated (${live.global_inflight}/${maxConc})`);
+    else if (liveConcPct >= 75) watches.push(`Live concurrency high (${live.global_inflight}/${maxConc})`);
+    if (liveCtxPct >= 90) risks.push(`Active context saturated (${liveCtxPct}%)`);
+    else if (liveCtxPct >= 75) watches.push(`Active context high (${liveCtxPct}%)`);
+
+    const peakConc = Number(s.peak_concurrency || 0);
+    if (peakConc >= Math.ceil(maxConc * 0.8)) {
+      watches.push(`Peak load hit c=${peakConc}/${maxConc}`);
+    } else if (peakConc > 0) {
+      goods.push(`Peak load c=${peakConc}/${maxConc}`);
+    }
+
+    const totalReqs = Number(s.total_requests || 0);
+    if (totalReqs > 0) {
+      const errReqs = Number(s.error_requests || 0);
+      const rlReqs = Number(s.rate_limited || 0);
+      const qReqs = Number(s.quota_rejected || 0);
+      const errRate = errReqs / totalReqs;
+      if ((totalReqs >= 5 && errRate >= 0.05) || (totalReqs >= 10 && Number(s.success_rate_pct || 0) < 90)) {
+        risks.push(`High failure rate (${s.success_rate_pct}% ok · ${errReqs} err)`);
+      } else if (errReqs > 0 || rlReqs > 0 || qReqs > 0) {
+        const parts = [];
+        if (errReqs > 0) parts.push(`${errReqs} err`);
+        if (rlReqs > 0) parts.push(`${rlReqs} 429`);
+        if (qReqs > 0) parts.push(`${qReqs} 402`);
+        watches.push(`Rejections/errors: ${parts.join(", ")}`);
+      } else {
+        goods.push(`Success ${s.success_rate_pct}% (${fmtNum(totalReqs)} reqs)`);
+      }
+
+      if (Number(s.p95_ttft_ms || 0) >= 5000) {
+        risks.push(`P95 TTFT degraded (${fmtDurationMs(s.p95_ttft_ms)})`);
+      } else if (Number(s.p95_ttft_ms || 0) >= 2000) {
+        watches.push(`P95 TTFT elevated (${fmtDurationMs(s.p95_ttft_ms)})`);
+      } else if (Number(s.p95_ttft_ms || 0) > 0) {
+        goods.push(`P95 TTFT ${fmtDurationMs(s.p95_ttft_ms)}`);
+      }
+
+      if (Number(s.p95_latency_ms || 0) >= 30000) {
+        watches.push(`P95 latency ${fmtDurationMs(s.p95_latency_ms)}`);
+      }
+
+      if (Number(s.prompt_tokens || 0) >= 100000) {
+        if (Number(s.cache_hit_pct || 0) < 50) {
+          watches.push(`Low prompt cache hit (${s.cache_hit_pct}%)`);
+        } else {
+          goods.push(`Cache hit ${s.cache_hit_pct}%`);
+        }
+      }
+
+      const c1 = byConc.find((r) => r.bucket === "c=1");
+      if (c1 && c1.avg_decode_tps > 0) {
+        const degraded = byConc.find(
+          (r) => r.bucket !== "c=1" && r.requests >= 3 && r.avg_decode_tps > 0 && r.avg_decode_tps / c1.avg_decode_tps < 0.6
+        );
+        if (degraded) {
+          const pct = Math.round((degraded.avg_decode_tps / c1.avg_decode_tps) * 100);
+          watches.push(`Decode drop at ${degraded.bucket} (${pct}% of c=1)`);
+        }
+      }
+    } else {
+      goods.push("No requests in selected window");
+    }
+
+    const level = risks.length > 0 ? "risk" : watches.length > 0 ? "warn" : "ok";
+    const headline =
+      level === "risk"
+        ? `Risk Detected — ${risks.length} Critical Signal${risks.length > 1 ? "s" : ""}`
+        : level === "warn"
+        ? `Operational Watch — ${watches.length} Attention Signal${watches.length > 1 ? "s" : ""}`
+        : "Operational Health Nominal";
+
+    el.className = `health-radar state-${level}`;
+    const chips = [
+      ...risks.map((m) => `<span class="sig-chip sig-risk"><span class="sig-tag">RISK</span>${esc(m)}</span>`),
+      ...watches.map((m) => `<span class="sig-chip sig-warn"><span class="sig-tag">WATCH</span>${esc(m)}</span>`),
+      ...goods.map((m) => `<span class="sig-chip sig-ok"><span class="sig-tag">OK</span>${esc(m)}</span>`),
+    ].join("");
+
+    const metaBits = [
+      `Window: ${state.hours >= 24 ? `${Math.round(state.hours / 24)}d` : `${state.hours}h`}`,
+      `Live Load: ${live.global_inflight || 0}/${maxConc} (${liveConcPct}%)`,
+      `Ctx Budget: ${liveCtxPct}%`,
+      `Decode: ${(s.avg_decode_tps ?? 0).toFixed(1)} tok/s`,
+    ];
+
+    el.innerHTML = `
+      <div class="radar-top">
+        <div class="radar-title-wrap">
+          <span class="radar-dot ${level}"></span>
+          <span class="radar-title">${esc(headline)}</span>
+        </div>
+        <div class="radar-meta">${metaBits.map((b) => `<span>${esc(b)}</span>`).join("")}</div>
+      </div>
+      <div class="radar-signals">${chips}</div>
+    `;
+  }
+
   function renderTimeseriesSVG(series) {
     const wrap = $("timeseries-chart");
+    const isPerf = state.chartMode === "perf";
+    if ($("ts-title")) {
+      $("ts-title").textContent = isPerf ? "Decode Speed & TTFT Trend" : "Token & Credit Throughput";
+    }
+    if ($("ts-sub")) {
+      $("ts-sub").textContent = isPerf
+        ? "Avg Decode tok/s (left) vs Avg TTFT ms (right) · red markers = non-OK buckets"
+        : "Uncached Input vs Cached Prefix vs Output";
+    }
+    if ($("ts-legend")) {
+      $("ts-legend").innerHTML = isPerf
+        ? `<span><i class="swatch sw-out"></i>Decode tok/s</span><span><i class="swatch sw-ttft"></i>Avg TTFT</span><span><i class="swatch sw-err"></i>Errors</span>`
+        : `<span><i class="swatch sw-in"></i>Uncached In</span><span><i class="swatch sw-cached"></i>Cached</span><span><i class="swatch sw-out"></i>Output</span>`;
+    }
+
     if (!series || series.length === 0) {
       wrap.innerHTML = `<div class="chart-empty">No traffic recorded in this time window.</div>`;
       return;
     }
-    const W = 680, H = 190, padL = 44, padR = 12, padT = 10, padB = 26;
+
+    const W = 680, H = 190, padL = 46, padR = isPerf ? 48 : 12, padT = 12, padB = 26;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
+    const labelEvery = Math.max(1, Math.ceil(series.length / 8));
+    const fmtBucketLabel = (ts) => {
+      const dt = new Date(ts);
+      return state.hours <= 72
+        ? `${String(dt.getHours()).padStart(2, "0")}:00`
+        : `${dt.getMonth() + 1}/${dt.getDate()}`;
+    };
+
+    if (isPerf) {
+      const maxTps = Math.max(10, ...series.map((d) => Number(d.avg_decode_tps || 0))) * 1.12;
+      const maxTtft = Math.max(100, ...series.map((d) => Number(d.avg_ttft_ms || 0))) * 1.15;
+      let grid = "";
+      for (let i = 0; i <= 4; i++) {
+        const y = padT + (plotH * i) / 4;
+        const tpsVal = Math.round(maxTps * (1 - i / 4));
+        const ttftVal = Math.round(maxTtft * (1 - i / 4));
+        grid += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#edf0f4" stroke-width="1"/>`;
+        grid += `<text x="${padL - 6}" y="${y + 3}" text-anchor="end" font-size="9.5" fill="#047857" font-family="monospace">${tpsVal}</text>`;
+        grid += `<text x="${W - padR + 6}" y="${y + 3}" text-anchor="start" font-size="9.5" fill="#b45309" font-family="monospace">${fmtDurationMs(ttftVal)}</text>`;
+      }
+
+      const xFor = (idx) =>
+        series.length === 1 ? padL + plotW / 2 : padL + (plotW * idx) / (series.length - 1);
+      const yTps = (v) => padT + plotH - (Math.max(0, Number(v || 0)) / maxTps) * plotH;
+      const yTtft = (v) => padT + plotH - (Math.max(0, Number(v || 0)) / maxTtft) * plotH;
+
+      const tpsPts = series.map((d, i) => `${xFor(i).toFixed(1)},${yTps(d.avg_decode_tps).toFixed(1)}`);
+      const ttftPts = series.map((d, i) => `${xFor(i).toFixed(1)},${yTtft(d.avg_ttft_ms).toFixed(1)}`);
+
+      let shapes = "";
+      if (series.length > 1) {
+        const areaPts = `${xFor(0).toFixed(1)},${(padT + plotH).toFixed(1)} ${tpsPts.join(" ")} ${xFor(series.length - 1).toFixed(1)},${(padT + plotH).toFixed(1)}`;
+        shapes += `<polygon points="${areaPts}" fill="#059669" fill-opacity="0.10" />`;
+        shapes += `<polyline points="${tpsPts.join(" ")}" fill="none" stroke="#059669" stroke-width="2" />`;
+        shapes += `<polyline points="${ttftPts.join(" ")}" fill="none" stroke="#d97706" stroke-width="1.8" stroke-dasharray="4 3" />`;
+      }
+
+      series.forEach((d, idx) => {
+        const x = xFor(idx);
+        const tip = `${esc(d.ts)}\nRequests: ${fmtNum(d.requests)} (non-ok: ${fmtNum(d.non_ok_requests)})\nDecode: ${(d.avg_decode_tps ?? 0).toFixed(1)} tok/s\nAvg TTFT: ${Math.round(d.avg_ttft_ms || 0)} ms`;
+        shapes += `<circle cx="${x.toFixed(1)}" cy="${yTps(d.avg_decode_tps).toFixed(1)}" r="3.2" fill="#059669"><title>${tip}</title></circle>`;
+        shapes += `<circle cx="${x.toFixed(1)}" cy="${yTtft(d.avg_ttft_ms).toFixed(1)}" r="3" fill="#d97706"><title>${tip}</title></circle>`;
+        if ((d.non_ok_requests || 0) > 0) {
+          shapes += `<circle cx="${x.toFixed(1)}" cy="${(padT + plotH - 4).toFixed(1)}" r="3.5" fill="#dc2626"><title>${esc(d.ts)}\nNon-OK requests: ${fmtNum(d.non_ok_requests)}</title></circle>`;
+        }
+        if (idx % labelEvery === 0 || idx === series.length - 1) {
+          shapes += `<text x="${x.toFixed(1)}" y="${H - 7}" text-anchor="middle" font-size="9.5" fill="#6b7280" font-family="monospace">${fmtBucketLabel(d.ts)}</text>`;
+        }
+      });
+
+      wrap.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="100%" height="190" preserveAspectRatio="none">${grid}${shapes}</svg>`;
+      return;
+    }
+
     const totals = series.map((d) => (d.uncached_input || 0) + (d.cached_input || 0) + (d.output_tokens || 0));
     const maxVal = Math.max(1, ...totals);
     const barStep = plotW / Math.max(1, series.length);
@@ -228,36 +468,189 @@
     }
 
     let bars = "";
-    const labelEvery = Math.max(1, Math.ceil(series.length / 8));
     series.forEach((d, idx) => {
       const x = padL + idx * barStep + (barStep - barW) / 2;
       const hIn = ((d.uncached_input || 0) / maxVal) * plotH;
       const hCa = ((d.cached_input || 0) / maxVal) * plotH;
       const hOut = ((d.output_tokens || 0) / maxVal) * plotH;
+      const extra = `\nReqs: ${fmtNum(d.requests)} · Decode: ${(d.avg_decode_tps ?? 0).toFixed(1)} tok/s · TTFT: ${Math.round(d.avg_ttft_ms || 0)} ms`;
 
       let yCur = padT + plotH;
       if (hIn > 0) {
         yCur -= hIn;
-        bars += `<rect x="${x}" y="${yCur}" width="${barW}" height="${hIn}" fill="#111827"><title>${esc(d.ts)}\nUncached In: ${fmtNum(d.uncached_input)}</title></rect>`;
+        bars += `<rect x="${x}" y="${yCur}" width="${barW}" height="${hIn}" fill="#111827"><title>${esc(d.ts)}\nUncached In: ${fmtNum(d.uncached_input)}${extra}</title></rect>`;
       }
       if (hOut > 0) {
         yCur -= hOut;
-        bars += `<rect x="${x}" y="${yCur}" width="${barW}" height="${hOut}" fill="#059669"><title>${esc(d.ts)}\nOutput: ${fmtNum(d.output_tokens)}</title></rect>`;
+        bars += `<rect x="${x}" y="${yCur}" width="${barW}" height="${hOut}" fill="#059669"><title>${esc(d.ts)}\nOutput: ${fmtNum(d.output_tokens)}${extra}</title></rect>`;
       }
       if (hCa > 0) {
         yCur -= hCa;
-        bars += `<rect x="${x}" y="${yCur}" width="${barW}" height="${hCa}" fill="#93c5fd"><title>${esc(d.ts)}\nCached: ${fmtNum(d.cached_input)}</title></rect>`;
+        bars += `<rect x="${x}" y="${yCur}" width="${barW}" height="${hCa}" fill="#93c5fd"><title>${esc(d.ts)}\nCached: ${fmtNum(d.cached_input)}${extra}</title></rect>`;
+      }
+      if ((d.non_ok_requests || 0) > 0) {
+        bars += `<rect x="${x}" y="${padT + plotH - 2}" width="${barW}" height="3" fill="#dc2626"><title>${esc(d.ts)}\nNon-OK requests: ${fmtNum(d.non_ok_requests)}</title></rect>`;
       }
       if (idx % labelEvery === 0 || idx === series.length - 1) {
-        const dt = new Date(d.ts);
-        const lbl = state.hours <= 72
-          ? `${String(dt.getHours()).padStart(2, "0")}:00`
-          : `${dt.getMonth() + 1}/${dt.getDate()}`;
-        bars += `<text x="${x + barW / 2}" y="${H - 7}" text-anchor="middle" font-size="9.5" fill="#6b7280" font-family="monospace">${lbl}</text>`;
+        bars += `<text x="${x + barW / 2}" y="${H - 7}" text-anchor="middle" font-size="9.5" fill="#6b7280" font-family="monospace">${fmtBucketLabel(d.ts)}</text>`;
       }
     });
 
     wrap.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="100%" height="190" preserveAspectRatio="none">${grid}${bars}</svg>`;
+  }
+
+  function renderAnalyticsPanels(data) {
+    const s = data.summary || {};
+    const live = data.live || {};
+    const byConc = data.by_concurrency || [];
+    const byCtx = data.by_context || [];
+    const byThink = data.by_thinking || [];
+    const errs = data.error_breakdown || [];
+
+    // 1. Load Scaling by Concurrency
+    const c1 = byConc.find((r) => r.bucket === "c=1");
+    const c1Tps = c1 && c1.avg_decode_tps > 0 ? Number(c1.avg_decode_tps) : 0;
+    const maxConc = Number(live.max_concurrent_requests || 10);
+    $("conc-sub").textContent = c1Tps > 0
+      ? `Peak c=${s.peak_concurrency || 0} / ${maxConc} · c=1 baseline ${c1Tps.toFixed(1)} tok/s`
+      : `Peak c=${s.peak_concurrency || 0} / ${maxConc} across selected window`;
+
+    $("conc-stats-body").innerHTML = byConc.map((r) => {
+      const share = Math.min(100, Math.max(0, Number(r.share_pct || 0)));
+      let deltaHtml = "";
+      if (r.bucket === "c=1") {
+        deltaHtml = `<span class="delta-tag heat-neutral">base</span>`;
+      } else if (c1Tps > 0 && r.avg_decode_tps > 0) {
+        const retPct = Math.round((r.avg_decode_tps / c1Tps) * 100);
+        const cls = retPct < 55 ? "heat-risk" : retPct < 75 ? "heat-warn" : "heat-ok";
+        deltaHtml = `<span class="delta-tag ${cls}">${retPct}%</span>`;
+      }
+      const ttftCls = ttftHeatClass(r.p95_ttft_ms, r.avg_ttft_ms);
+      return `
+        <tr>
+          <td class="mono" style="font-weight:600;">${esc(r.bucket)}</td>
+          <td class="num">
+            <div class="share-cell">
+              <span class="mono">${fmtNum(r.requests)} <span class="muted">(${share.toFixed(0)}%)</span></span>
+              <div class="mini-bar"><div class="mini-bar-fill blue" style="width:${share}%"></div></div>
+            </div>
+          </td>
+          <td class="num mono">${(r.avg_decode_tps ?? 0).toFixed(1)}${deltaHtml}</td>
+          <td class="num"><span class="heat-pill ${ttftCls}">${fmtDurationMs(r.avg_ttft_ms)} / ${fmtDurationMs(r.p95_ttft_ms)}</span></td>
+          <td class="num mono">${fmtDurationMs(r.avg_latency_ms)} / ${fmtDurationMs(r.p95_latency_ms)}</td>
+          <td class="num mono muted">${fmtCompact(Math.round(r.avg_active_ctx || 0))}</td>
+        </tr>
+      `;
+    }).join("") || `<tr><td colspan="6" class="muted" style="text-align:center;padding:18px;">No completed requests in selected window.</td></tr>`;
+
+    // 2. Performance by Context Length
+    $("ctx-sub").textContent = byCtx.length
+      ? `Avg prompt ${fmtCompact(Math.round(s.avg_prompt_tokens || 0))} · P95 ${fmtCompact(Math.round(s.p95_prompt_tokens || 0))} tokens`
+      : "Prompt size impact on cache hit, TTFT, and decode speed";
+
+    $("ctx-stats-body").innerHTML = byCtx.map((r) => {
+      const share = Math.min(100, Math.max(0, Number(r.share_pct || 0)));
+      const cachePct = Math.min(100, Math.max(0, Number(r.cache_hit_pct || 0)));
+      const cacheBarCls = cachePct >= 75 ? "green" : cachePct >= 40 ? "amber" : "red";
+      const ttftCls = ttftHeatClass(r.p95_ttft_ms, r.avg_ttft_ms);
+      return `
+        <tr>
+          <td class="mono" style="font-weight:600;">${esc(r.bucket)}</td>
+          <td class="num">
+            <div class="share-cell">
+              <span class="mono">${fmtNum(r.requests)} <span class="muted">(${share.toFixed(0)}%)</span></span>
+              <div class="mini-bar"><div class="mini-bar-fill" style="width:${share}%"></div></div>
+            </div>
+          </td>
+          <td class="num">
+            <div class="share-cell">
+              <span class="mono">${cachePct.toFixed(0)}%</span>
+              <div class="mini-bar"><div class="mini-bar-fill ${cacheBarCls}" style="width:${cachePct}%"></div></div>
+            </div>
+          </td>
+          <td class="num mono">${(r.avg_decode_tps ?? 0).toFixed(1)}</td>
+          <td class="num"><span class="heat-pill ${ttftCls}">${fmtDurationMs(r.avg_ttft_ms)} / ${fmtDurationMs(r.p95_ttft_ms)}</span></td>
+          <td class="num mono">${fmtDurationMs(r.avg_latency_ms)}</td>
+        </tr>
+      `;
+    }).join("") || `<tr><td colspan="6" class="muted" style="text-align:center;padding:18px;">No completed requests in selected window.</td></tr>`;
+
+    // 3. Thinking Mode Impact
+    $("think-sub").textContent = byThink.length
+      ? `${byThink.length} active reasoning mode${byThink.length > 1 ? "s" : ""} · ${fmtCompact(s.credits_charged)} total credits`
+      : "Token footprint, latency, and credit share by reasoning effort";
+
+    const modeBadge = (m) => {
+      if (m === "xhigh" || m === "high") return `<span class="badge badge-warn">${esc(m)}</span>`;
+      if (m === "off") return `<span class="badge badge-neutral">${esc(m)}</span>`;
+      return `<span class="badge badge-info">${esc(m)}</span>`;
+    };
+
+    $("think-stats-body").innerHTML = byThink.map((r) => {
+      const credShare = Math.min(100, Math.max(0, Number(r.credit_share_pct || 0)));
+      return `
+        <tr>
+          <td>${modeBadge(r.mode)}</td>
+          <td class="num mono">${fmtNum(r.requests)} <span class="muted">(${(r.share_pct ?? 0).toFixed(0)}%)</span></td>
+          <td class="num mono">${fmtCompact(Math.round(r.avg_prompt_tokens || 0))} / ${fmtNum(Math.round(r.avg_completion_tokens || 0))}</td>
+          <td class="num mono">${(r.avg_decode_tps ?? 0).toFixed(1)}</td>
+          <td class="num mono">${fmtDurationMs(r.avg_latency_ms)}</td>
+          <td class="num">
+            <div class="share-cell">
+              <span class="mono">${credShare.toFixed(0)}% <span class="muted">(${fmtCompact(r.credits)})</span></span>
+              <div class="mini-bar"><div class="mini-bar-fill amber" style="width:${credShare}%"></div></div>
+            </div>
+          </td>
+        </tr>
+      `;
+    }).join("") || `<tr><td colspan="6" class="muted" style="text-align:center;padding:18px;">No completed requests in selected window.</td></tr>`;
+
+    // 4. Errors & Rejections Radar
+    const nonOkTotal = errs.reduce((acc, r) => acc + Number(r.count || 0), 0);
+    const nonOkPct = s.total_requests > 0 ? ((nonOkTotal / s.total_requests) * 100).toFixed(2) : "0.00";
+    $("error-sub").textContent = nonOkTotal > 0
+      ? `${fmtNum(nonOkTotal)} non-OK requests (${nonOkPct}% of window traffic)`
+      : "No failures, quota blocks, or rate-limit rejections detected";
+
+    const errWrap = $("error-radar-wrap");
+    if (errs.length === 0) {
+      errWrap.innerHTML = `
+        <div class="radar-empty-ok">
+          <span class="radar-dot ok"></span>
+          <div>
+            <strong>Zero errors or rejections</strong> in the selected time window
+            (${fmtNum(s.ok_requests || 0)} successful requests).
+          </div>
+        </div>
+      `;
+    } else {
+      errWrap.innerHTML = `
+        <div class="table-wrap">
+          <table class="data-table compact">
+            <thead>
+              <tr>
+                <th>Status</th>
+                <th>Error Code</th>
+                <th class="num">Count</th>
+                <th>Last Seen</th>
+                <th>Sample Message</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${errs.map((r) => `
+                <tr>
+                  <td>${statusBadge(r.status)} <span class="mono muted">${r.http_status}</span></td>
+                  <td class="mono" style="font-weight:600;">${esc(r.error_code)}</td>
+                  <td class="num mono">${fmtNum(r.count)} <span class="muted">(${(r.share_pct ?? 0).toFixed(1)}%)</span></td>
+                  <td class="mono muted">${fmtTime(r.last_seen)}</td>
+                  <td class="err-msg-cell" title="${esc(r.sample_message)}">${esc(r.sample_message || "—")}</td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        </div>
+      `;
+    }
   }
 
   function renderWorkerCard(w, editable = false) {
@@ -374,7 +767,10 @@
     $("kpi-avg-out").textContent = `${fmtNum(Math.round(s.avg_completion_tokens ?? 0))} tok`;
     $("kpi-avg-out-sub").textContent = `p50 ${fmtNum(Math.round(s.p50_completion_tokens ?? 0))} · p95 ${fmtNum(Math.round(s.p95_completion_tokens ?? 0))} · max ${fmtNum(s.max_completion_tokens ?? 0)}`;
 
-    renderTimeseriesSVG(data.timeseries);
+    state.lastTimeseries = data.timeseries || [];
+    renderHealthRadar(data);
+    renderTimeseriesSVG(state.lastTimeseries);
+    renderAnalyticsPanels(data);
 
     cachedWorkers = live.workers || [];
     $("overview-workers").innerHTML = live.workers.map((w) => renderWorkerCard(w, false)).join("") || `<div class="muted">No workers registered.</div>`;

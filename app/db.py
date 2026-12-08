@@ -667,6 +667,8 @@ class Database:
         latency_ms: int,
         error_code: str = "",
         error_message: str = "",
+        concurrency_at_start: int = 0,
+        active_ctx_at_start: int = 0,
     ) -> int:
         assert self.pool is not None
         res_amt = max(0, int(credits_reserved))
@@ -681,9 +683,9 @@ class Database:
                         profile_id, requested_model, prompt_tokens, cached_tokens, completion_tokens,
                         credits_reserved, credits_charged, thinking_requested, thinking_applied,
                         max_tokens_applied, status, http_status, error_code, error_message,
-                        ttft_ms, latency_ms
+                        ttft_ms, latency_ms, concurrency_at_start, active_ctx_at_start
                     ) VALUES (
-                        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22
+                        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24
                     ) ON CONFLICT (request_id) DO NOTHING
                     RETURNING request_id
                     """,
@@ -709,6 +711,8 @@ class Database:
                     str(error_message or "")[:240],
                     max(0, int(ttft_ms)),
                     max(0, int(latency_ms)),
+                    max(0, int(concurrency_at_start)),
+                    max(0, int(active_ctx_at_start)),
                 )
                 if inserted is None:
                     # Already settled (or reaped); do not double-charge or double-release
@@ -1017,10 +1021,15 @@ class Database:
                     date_trunc($1, created_at) AS ts,
                     COUNT(*)::bigint AS requests,
                     COUNT(*) FILTER (WHERE status = 'ok')::bigint AS ok_requests,
+                    COUNT(*) FILTER (WHERE status <> 'ok')::bigint AS non_ok_requests,
                     COALESCE(SUM(prompt_tokens - cached_tokens), 0)::bigint AS uncached_input,
                     COALESCE(SUM(cached_tokens), 0)::bigint AS cached_input,
                     COALESCE(SUM(completion_tokens), 0)::bigint AS output_tokens,
-                    COALESCE(SUM(credits_charged), 0)::bigint AS credits
+                    COALESCE(SUM(credits_charged), 0)::bigint AS credits,
+                    COALESCE(AVG(ttft_ms) FILTER (WHERE status = 'ok' AND ttft_ms > 0), 0)::float AS avg_ttft_ms,
+                    COALESCE(SUM(completion_tokens) FILTER (WHERE status = 'ok' AND completion_tokens > 0 AND latency_ms > ttft_ms), 0)::bigint AS dec_tokens_sum,
+                    COALESCE(SUM(latency_ms - ttft_ms) FILTER (WHERE status = 'ok' AND completion_tokens > 0 AND latency_ms > ttft_ms), 0)::bigint AS dec_ms_sum,
+                    COALESCE(MAX(concurrency_at_start), 0)::int AS max_recorded_conc
                 FROM usage_ledger
                 WHERE created_at >= NOW() - make_interval(hours => $2)
                 GROUP BY 1
@@ -1053,11 +1062,171 @@ class Database:
                 """,
                 hours,
             )
+            by_concurrency_rows = await conn.fetch(
+                """
+                WITH win AS (
+                    SELECT
+                        id,
+                        created_at,
+                        created_at - (GREATEST(latency_ms, 1) * INTERVAL '1 millisecond') AS started_at,
+                        prompt_tokens,
+                        completion_tokens,
+                        ttft_ms,
+                        latency_ms,
+                        concurrency_at_start,
+                        active_ctx_at_start
+                    FROM usage_ledger
+                    WHERE created_at >= NOW() - make_interval(hours => $1)
+                      AND status = 'ok'
+                ),
+                eff AS (
+                    SELECT
+                        w.*,
+                        CASE
+                            WHEN w.concurrency_at_start > 0 THEN w.concurrency_at_start
+                            ELSE GREATEST(
+                                1,
+                                (
+                                    SELECT COUNT(*)::int
+                                    FROM win w2
+                                    WHERE w2.created_at >= w.started_at
+                                      AND w2.started_at <= w.created_at
+                                )
+                            )
+                        END AS eff_conc
+                    FROM win w
+                ),
+                bucketed AS (
+                    SELECT
+                        CASE
+                            WHEN eff_conc <= 1 THEN 1
+                            WHEN eff_conc = 2 THEN 2
+                            WHEN eff_conc <= 4 THEN 3
+                            WHEN eff_conc <= 8 THEN 4
+                            ELSE 5
+                        END AS sort_key,
+                        CASE
+                            WHEN eff_conc <= 1 THEN 'c=1'
+                            WHEN eff_conc = 2 THEN 'c=2'
+                            WHEN eff_conc <= 4 THEN 'c=3-4'
+                            WHEN eff_conc <= 8 THEN 'c=5-8'
+                            ELSE 'c=9+'
+                        END AS bucket,
+                        eff_conc,
+                        prompt_tokens,
+                        completion_tokens,
+                        ttft_ms,
+                        latency_ms,
+                        CASE WHEN active_ctx_at_start > 0 THEN active_ctx_at_start ELSE prompt_tokens END AS eff_ctx
+                    FROM eff
+                )
+                SELECT
+                    sort_key,
+                    bucket,
+                    COUNT(*)::bigint AS requests,
+                    MAX(eff_conc)::int AS max_conc,
+                    COALESCE(AVG(eff_ctx), 0)::float AS avg_active_ctx,
+                    COALESCE(AVG(ttft_ms) FILTER (WHERE ttft_ms > 0), 0)::float AS avg_ttft_ms,
+                    COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE ttft_ms > 0), 0)::float AS p95_ttft_ms,
+                    COALESCE(AVG(latency_ms) FILTER (WHERE latency_ms > 0), 0)::float AS avg_latency_ms,
+                    COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY latency_ms) FILTER (WHERE latency_ms > 0), 0)::float AS p95_latency_ms,
+                    COALESCE(SUM(completion_tokens) FILTER (WHERE completion_tokens > 0 AND latency_ms > ttft_ms), 0)::bigint AS dec_tokens_sum,
+                    COALESCE(SUM(latency_ms - ttft_ms) FILTER (WHERE completion_tokens > 0 AND latency_ms > ttft_ms), 0)::bigint AS dec_ms_sum
+                FROM bucketed
+                GROUP BY sort_key, bucket
+                ORDER BY sort_key ASC
+                """,
+                hours,
+            )
+            by_context_rows = await conn.fetch(
+                """
+                WITH b AS (
+                    SELECT
+                        CASE
+                            WHEN prompt_tokens < 4096 THEN 1
+                            WHEN prompt_tokens < 16384 THEN 2
+                            WHEN prompt_tokens < 32768 THEN 3
+                            WHEN prompt_tokens < 65536 THEN 4
+                            ELSE 5
+                        END AS sort_key,
+                        CASE
+                            WHEN prompt_tokens < 4096 THEN '<4K'
+                            WHEN prompt_tokens < 16384 THEN '4K-16K'
+                            WHEN prompt_tokens < 32768 THEN '16K-32K'
+                            WHEN prompt_tokens < 65536 THEN '32K-64K'
+                            ELSE '64K+'
+                        END AS bucket,
+                        prompt_tokens,
+                        cached_tokens,
+                        completion_tokens,
+                        ttft_ms,
+                        latency_ms
+                    FROM usage_ledger
+                    WHERE created_at >= NOW() - make_interval(hours => $1)
+                      AND status = 'ok'
+                )
+                SELECT
+                    sort_key,
+                    bucket,
+                    COUNT(*)::bigint AS requests,
+                    COALESCE(SUM(prompt_tokens), 0)::bigint AS prompt_tokens,
+                    COALESCE(SUM(cached_tokens), 0)::bigint AS cached_tokens,
+                    COALESCE(AVG(completion_tokens), 0)::float AS avg_completion_tokens,
+                    COALESCE(AVG(ttft_ms) FILTER (WHERE ttft_ms > 0), 0)::float AS avg_ttft_ms,
+                    COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE ttft_ms > 0), 0)::float AS p95_ttft_ms,
+                    COALESCE(AVG(latency_ms) FILTER (WHERE latency_ms > 0), 0)::float AS avg_latency_ms,
+                    COALESCE(SUM(completion_tokens) FILTER (WHERE completion_tokens > 0 AND latency_ms > ttft_ms), 0)::bigint AS dec_tokens_sum,
+                    COALESCE(SUM(latency_ms - ttft_ms) FILTER (WHERE completion_tokens > 0 AND latency_ms > ttft_ms), 0)::bigint AS dec_ms_sum
+                FROM b
+                GROUP BY sort_key, bucket
+                ORDER BY sort_key ASC
+                """,
+                hours,
+            )
+            by_thinking_rows = await conn.fetch(
+                """
+                SELECT
+                    COALESCE(NULLIF(thinking_applied, ''), 'default') AS mode,
+                    COUNT(*)::bigint AS requests,
+                    COALESCE(AVG(prompt_tokens), 0)::float AS avg_prompt_tokens,
+                    COALESCE(AVG(completion_tokens), 0)::float AS avg_completion_tokens,
+                    COALESCE(AVG(ttft_ms) FILTER (WHERE ttft_ms > 0), 0)::float AS avg_ttft_ms,
+                    COALESCE(AVG(latency_ms) FILTER (WHERE latency_ms > 0), 0)::float AS avg_latency_ms,
+                    COALESCE(SUM(credits_charged), 0)::bigint AS credits,
+                    COALESCE(SUM(completion_tokens) FILTER (WHERE completion_tokens > 0 AND latency_ms > ttft_ms), 0)::bigint AS dec_tokens_sum,
+                    COALESCE(SUM(latency_ms - ttft_ms) FILTER (WHERE completion_tokens > 0 AND latency_ms > ttft_ms), 0)::bigint AS dec_ms_sum
+                FROM usage_ledger
+                WHERE created_at >= NOW() - make_interval(hours => $1)
+                  AND status = 'ok'
+                GROUP BY 1
+                ORDER BY requests DESC
+                """,
+                hours,
+            )
+            error_rows = await conn.fetch(
+                """
+                SELECT
+                    status,
+                    http_status,
+                    COALESCE(NULLIF(error_code, ''), status) AS error_code,
+                    COUNT(*)::bigint AS count,
+                    MAX(created_at) AS last_seen,
+                    (ARRAY_AGG(error_message ORDER BY created_at DESC) FILTER (WHERE error_message <> ''))[1] AS sample_message
+                FROM usage_ledger
+                WHERE created_at >= NOW() - make_interval(hours => $1)
+                  AND status <> 'ok'
+                GROUP BY status, http_status, COALESCE(NULLIF(error_code, ''), status)
+                ORDER BY count DESC, last_seen DESC
+                LIMIT 10
+                """,
+                hours,
+            )
 
         tot_req = int(summary["total_requests"])
         ok_req = int(summary["ok_requests"])
         p_tok = int(summary["prompt_tokens"])
         c_tok = int(summary["cached_tokens"])
+        tot_credits = int(summary["credits_charged"])
         cache_hit_pct = round((c_tok / p_tok) * 100.0, 2) if p_tok > 0 else 0.0
         success_rate_pct = round((ok_req / tot_req) * 100.0, 2) if tot_req > 0 else 0.0
         dec_ms = int(summary["dec_ms_sum"])
@@ -1066,6 +1235,7 @@ class Database:
         avg_e2e_tps = round(int(summary["e2e_tokens_sum"]) / (e2e_ms / 1000.0), 1) if e2e_ms > 0 else 0.0
         pf_ms = int(summary["pf_ms_sum"])
         avg_prefill_tps = round(int(summary["pf_tokens_sum"]) / (pf_ms / 1000.0), 1) if pf_ms > 0 else 0.0
+        peak_concurrency = max((int(r["max_conc"]) for r in by_concurrency_rows), default=0)
         return {
             "window_hours": hours,
             "summary": {
@@ -1080,7 +1250,7 @@ class Database:
                 "cached_tokens": c_tok,
                 "uncached_input_tokens": max(0, p_tok - c_tok),
                 "completion_tokens": int(summary["completion_tokens"]),
-                "credits_charged": int(summary["credits_charged"]),
+                "credits_charged": tot_credits,
                 "cache_hit_pct": cache_hit_pct,
                 "avg_prompt_tokens": round(float(summary["avg_prompt_tokens"]), 1),
                 "p50_prompt_tokens": round(float(summary["p50_prompt_tokens"]), 1),
@@ -1100,6 +1270,7 @@ class Database:
                 "p95_decode_tps": round(float(summary["p95_decode_tps"]), 1),
                 "avg_e2e_tps": avg_e2e_tps,
                 "avg_prefill_tps": avg_prefill_tps,
+                "peak_concurrency": peak_concurrency,
             },
             "inventory": {
                 "total_accounts": int(counts["total_accounts"]),
@@ -1113,12 +1284,72 @@ class Database:
                     "ts": _dt_iso(r["ts"]),
                     "requests": int(r["requests"]),
                     "ok_requests": int(r["ok_requests"]),
+                    "non_ok_requests": int(r["non_ok_requests"]),
                     "uncached_input": int(r["uncached_input"]),
                     "cached_input": int(r["cached_input"]),
                     "output_tokens": int(r["output_tokens"]),
                     "credits": int(r["credits"]),
+                    "avg_ttft_ms": round(float(r["avg_ttft_ms"]), 1),
+                    "avg_decode_tps": round(int(r["dec_tokens_sum"]) / (int(r["dec_ms_sum"]) / 1000.0), 1) if int(r["dec_ms_sum"]) > 0 else 0.0,
+                    "peak_concurrency": int(r["max_recorded_conc"]),
                 }
                 for r in series_rows
+            ],
+            "by_concurrency": [
+                {
+                    "bucket": r["bucket"],
+                    "requests": int(r["requests"]),
+                    "share_pct": round((int(r["requests"]) / ok_req) * 100.0, 1) if ok_req > 0 else 0.0,
+                    "max_conc": int(r["max_conc"]),
+                    "avg_active_ctx": round(float(r["avg_active_ctx"]), 0),
+                    "avg_ttft_ms": round(float(r["avg_ttft_ms"]), 1),
+                    "p95_ttft_ms": round(float(r["p95_ttft_ms"]), 1),
+                    "avg_latency_ms": round(float(r["avg_latency_ms"]), 1),
+                    "p95_latency_ms": round(float(r["p95_latency_ms"]), 1),
+                    "avg_decode_tps": round(int(r["dec_tokens_sum"]) / (int(r["dec_ms_sum"]) / 1000.0), 1) if int(r["dec_ms_sum"]) > 0 else 0.0,
+                }
+                for r in by_concurrency_rows
+            ],
+            "by_context": [
+                {
+                    "bucket": r["bucket"],
+                    "requests": int(r["requests"]),
+                    "share_pct": round((int(r["requests"]) / ok_req) * 100.0, 1) if ok_req > 0 else 0.0,
+                    "cache_hit_pct": round((int(r["cached_tokens"]) / int(r["prompt_tokens"])) * 100.0, 1) if int(r["prompt_tokens"]) > 0 else 0.0,
+                    "avg_completion_tokens": round(float(r["avg_completion_tokens"]), 1),
+                    "avg_ttft_ms": round(float(r["avg_ttft_ms"]), 1),
+                    "p95_ttft_ms": round(float(r["p95_ttft_ms"]), 1),
+                    "avg_latency_ms": round(float(r["avg_latency_ms"]), 1),
+                    "avg_decode_tps": round(int(r["dec_tokens_sum"]) / (int(r["dec_ms_sum"]) / 1000.0), 1) if int(r["dec_ms_sum"]) > 0 else 0.0,
+                }
+                for r in by_context_rows
+            ],
+            "by_thinking": [
+                {
+                    "mode": r["mode"],
+                    "requests": int(r["requests"]),
+                    "share_pct": round((int(r["requests"]) / ok_req) * 100.0, 1) if ok_req > 0 else 0.0,
+                    "avg_prompt_tokens": round(float(r["avg_prompt_tokens"]), 1),
+                    "avg_completion_tokens": round(float(r["avg_completion_tokens"]), 1),
+                    "avg_ttft_ms": round(float(r["avg_ttft_ms"]), 1),
+                    "avg_latency_ms": round(float(r["avg_latency_ms"]), 1),
+                    "credits": int(r["credits"]),
+                    "credit_share_pct": round((int(r["credits"]) / tot_credits) * 100.0, 1) if tot_credits > 0 else 0.0,
+                    "avg_decode_tps": round(int(r["dec_tokens_sum"]) / (int(r["dec_ms_sum"]) / 1000.0), 1) if int(r["dec_ms_sum"]) > 0 else 0.0,
+                }
+                for r in by_thinking_rows
+            ],
+            "error_breakdown": [
+                {
+                    "status": r["status"],
+                    "http_status": int(r["http_status"]),
+                    "error_code": r["error_code"],
+                    "count": int(r["count"]),
+                    "share_pct": round((int(r["count"]) / tot_req) * 100.0, 1) if tot_req > 0 else 0.0,
+                    "last_seen": _dt_iso(r["last_seen"]),
+                    "sample_message": r["sample_message"] or "",
+                }
+                for r in error_rows
             ],
             "by_profile": [
                 {

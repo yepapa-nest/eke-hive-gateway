@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="ko">
+<html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Eke Hive Gateway — Operations Console</title>
-  <link rel="stylesheet" href="/admin/static/admin.css?v=4" />
+  <link rel="stylesheet" href="/admin/static/admin.css?v=5" />
 </head>
 <body>
   <div class="shell">
@@ -77,6 +77,16 @@
 
       <!-- TAB 01: OVERVIEW -->
       <section class="tab-panel active" id="tab-overview">
+        <div class="health-radar state-ok" id="health-radar">
+          <div class="radar-top">
+            <div class="radar-title-wrap">
+              <span class="radar-dot ok"></span>
+              <span class="radar-title">Loading operational telemetry...</span>
+            </div>
+            <div class="radar-meta"></div>
+          </div>
+        </div>
+
         <div class="kpi-grid" id="kpi-grid">
           <div class="kpi-card"><div class="kpi-label">Total Requests</div><div class="kpi-value" id="kpi-reqs">0</div><div class="kpi-sub" id="kpi-reqs-sub">—</div></div>
           <div class="kpi-card"><div class="kpi-label">Credits Charged</div><div class="kpi-value" id="kpi-credits">0</div><div class="kpi-sub" id="kpi-credits-sub">Cache excluded (0.0x)</div></div>
@@ -97,13 +107,19 @@
           <div class="panel">
             <div class="panel-head">
               <div>
-                <div class="panel-title">Token &amp; Credit Throughput</div>
-                <div class="panel-sub">Uncached Input vs Cached Prefix vs Output</div>
+                <div class="panel-title" id="ts-title">Token &amp; Credit Throughput</div>
+                <div class="panel-sub" id="ts-sub">Uncached Input vs Cached Prefix vs Output</div>
               </div>
-              <div class="legend">
-                <span><i class="swatch sw-in"></i>Uncached In</span>
-                <span><i class="swatch sw-cached"></i>Cached</span>
-                <span><i class="swatch sw-out"></i>Output</span>
+              <div class="chart-controls">
+                <div class="legend" id="ts-legend">
+                  <span><i class="swatch sw-in"></i>Uncached In</span>
+                  <span><i class="swatch sw-cached"></i>Cached</span>
+                  <span><i class="swatch sw-out"></i>Output</span>
+                </div>
+                <div class="segmented" id="ts-mode-selector">
+                  <button type="button" data-chart-mode="tokens" class="active">Tokens</button>
+                  <button type="button" data-chart-mode="perf">Performance</button>
+                </div>
               </div>
             </div>
             <div class="chart-wrap" id="timeseries-chart"></div>
@@ -117,6 +133,90 @@
               </div>
             </div>
             <div id="overview-workers" class="worker-list"></div>
+          </div>
+        </div>
+
+        <div class="analytics-grid">
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <div class="panel-title">Load Scaling by Concurrency</div>
+                <div class="panel-sub" id="conc-sub">Throughput retention &amp; latency across concurrent slots</div>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table compact">
+                <thead>
+                  <tr>
+                    <th>Load</th>
+                    <th class="num">Share</th>
+                    <th class="num">Decode (vs c=1)</th>
+                    <th class="num">TTFT (Avg / P95)</th>
+                    <th class="num">Latency (Avg / P95)</th>
+                    <th class="num">Avg Ctx</th>
+                  </tr>
+                </thead>
+                <tbody id="conc-stats-body"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <div class="panel-title">Performance by Context Length</div>
+                <div class="panel-sub" id="ctx-sub">Prompt size impact on cache hit, TTFT, and decode speed</div>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table compact">
+                <thead>
+                  <tr>
+                    <th>Context</th>
+                    <th class="num">Share</th>
+                    <th class="num">Cache Hit</th>
+                    <th class="num">Decode tok/s</th>
+                    <th class="num">TTFT (Avg / P95)</th>
+                    <th class="num">Avg Lat</th>
+                  </tr>
+                </thead>
+                <tbody id="ctx-stats-body"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <div class="panel-title">Thinking Mode Impact</div>
+                <div class="panel-sub" id="think-sub">Token footprint, latency, and credit share by reasoning effort</div>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table compact">
+                <thead>
+                  <tr>
+                    <th>Mode</th>
+                    <th class="num">Requests</th>
+                    <th class="num">Avg In / Out</th>
+                    <th class="num">Decode tok/s</th>
+                    <th class="num">Avg Lat</th>
+                    <th class="num">Credit Share</th>
+                  </tr>
+                </thead>
+                <tbody id="think-stats-body"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <div class="panel-title">Errors &amp; Rejections Radar</div>
+                <div class="panel-sub" id="error-sub">Non-OK requests grouped by status and error code</div>
+              </div>
+            </div>
+            <div id="error-radar-wrap"></div>
           </div>
         </div>
 
@@ -491,6 +591,6 @@
     </div>
   </div>
 
-  <script src="/admin/static/admin.js?v=4"></script>
+  <script src="/admin/static/admin.js?v=5"></script>
 </body>
 </html>

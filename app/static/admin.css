@@ -18,7 +18,7 @@
   --blue: #1d4ed8;
   --blue-bg: #eff6ff;
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
-  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Pretendard", "Noto Sans KR", sans-serif;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 }
 
 * { box-sizing: border-box; }
@@ -180,8 +180,97 @@ input:focus, select:focus { outline: 2px solid #cbd5e1; outline-offset: 0; borde
 .sw-in { background: #111827; }
 .sw-cached { background: #93c5fd; }
 .sw-out { background: #059669; }
+.sw-ttft { background: #d97706; }
+.sw-err { background: #dc2626; }
+.chart-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .chart-wrap { width: 100%; min-height: 190px; }
 .chart-empty { padding: 54px 0; text-align: center; color: var(--ink-3); font-size: 12px; }
+
+/* Operational Health & Risk Radar */
+.health-radar {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--green);
+  border-radius: 6px;
+  padding: 12px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.health-radar.state-ok { border-left-color: var(--green); background: linear-gradient(90deg, #f3fcf8 0%, var(--surface) 28%); }
+.health-radar.state-warn { border-left-color: var(--amber); background: linear-gradient(90deg, #fffcf0 0%, var(--surface) 32%); }
+.health-radar.state-risk { border-left-color: var(--red); background: linear-gradient(90deg, #fef5f5 0%, var(--surface) 32%); }
+.radar-top {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; flex-wrap: wrap;
+}
+.radar-title-wrap { display: flex; align-items: center; gap: 8px; }
+.radar-dot { width: 9px; height: 9px; border-radius: 50%; flex: 0 0 9px; }
+.radar-dot.ok { background: var(--green); box-shadow: 0 0 0 3px #d1fae5; }
+.radar-dot.warn { background: var(--amber); box-shadow: 0 0 0 3px #fef3c7; }
+.radar-dot.risk { background: var(--red); box-shadow: 0 0 0 3px #fee2e2; }
+.radar-title { font-size: 13px; font-weight: 600; color: var(--ink); }
+.radar-meta {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  font-family: var(--mono); font-size: 11px; color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+.radar-signals { display: flex; flex-wrap: wrap; gap: 6px; }
+.sig-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 8px; border-radius: 4px; font-size: 11.5px;
+  border: 1px solid var(--border); background: var(--surface);
+  color: var(--ink-2);
+}
+.sig-chip.sig-ok { border-color: #a7f3d0; background: var(--green-bg); color: #065f46; }
+.sig-chip.sig-warn { border-color: #fde68a; background: var(--amber-bg); color: #92400e; }
+.sig-chip.sig-risk { border-color: #fecaca; background: var(--red-bg); color: #991b1b; font-weight: 500; }
+.sig-tag {
+  font-family: var(--mono); font-size: 10px; font-weight: 700;
+  text-transform: uppercase; letter-spacing: 0.03em; opacity: 0.9;
+}
+
+/* Analytics Grid & Visual Micro-Meters */
+.analytics-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+@media (max-width: 1180px) { .analytics-grid { grid-template-columns: 1fr; } }
+
+.share-cell { display: flex; align-items: center; justify-content: flex-end; gap: 7px; }
+.mini-bar {
+  width: 52px; height: 6px; border-radius: 3px;
+  background: #e5e7eb; overflow: hidden; flex: 0 0 52px;
+}
+.mini-bar-fill { height: 100%; background: #334155; border-radius: 3px; }
+.mini-bar-fill.green { background: var(--green); }
+.mini-bar-fill.amber { background: var(--amber); }
+.mini-bar-fill.red { background: var(--red); }
+.mini-bar-fill.blue { background: var(--blue); }
+
+.heat-pill {
+  display: inline-block; padding: 1px 6px; border-radius: 4px;
+  font-family: var(--mono); font-size: 11px; font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.heat-ok { color: var(--green); background: var(--green-bg); }
+.heat-warn { color: var(--amber); background: var(--amber-bg); }
+.heat-risk { color: var(--red); background: var(--red-bg); }
+.heat-neutral { color: var(--ink-2); background: #f3f4f6; }
+
+.delta-tag {
+  display: inline-block; margin-left: 5px; padding: 1px 5px; border-radius: 3px;
+  font-family: var(--mono); font-size: 10px; font-weight: 600;
+}
+.radar-empty-ok {
+  display: flex; align-items: center; gap: 10px;
+  padding: 18px 14px; border-radius: 5px;
+  background: var(--green-bg); border: 1px solid #a7f3d0;
+  color: #065f46; font-size: 12.5px;
+}
+.err-msg-cell {
+  max-width: 210px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--mono); font-size: 11px; color: var(--ink-2);
+}
+.data-table.compact th { padding: 6px 8px; font-size: 10.5px; }
+.data-table.compact td { padding: 7px 8px; font-size: 12px; }
 
 /* Workers & Meters */
 .worker-list, .node-list { display: flex; flex-direction: column; gap: 10px; }
