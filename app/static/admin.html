@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Eke Hive Gateway — Operations Console</title>
+  <link rel="stylesheet" href="/admin/static/admin.css?v=3" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">EHG</div>
+        <div>
+          <div class="brand-name">Eke Hive Gateway</div>
+          <div class="brand-sub" id="node-meta">connecting...</div>
+        </div>
+      </div>
+
+      <nav class="nav" id="nav-tabs">
+        <a class="nav-item active" href="/admin/overview" data-tab="overview">
+          <span class="nav-code">01</span> Overview
+        </a>
+        <a class="nav-item" href="/admin/policy" data-tab="policy">
+          <span class="nav-code">02</span> Policy &amp; Limits
+        </a>
+        <a class="nav-item" href="/admin/identities" data-tab="identities">
+          <span class="nav-code">03</span> Identities &amp; Keys
+        </a>
+        <a class="nav-item" href="/admin/workers" data-tab="workers">
+          <span class="nav-code">04</span> Workers &amp; Nodes
+        </a>
+        <a class="nav-item" href="/admin/ledger" data-tab="ledger">
+          <span class="nav-code">05</span> Request Ledger
+        </a>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="infra-row">
+          <span class="dot" id="dot-pg"></span>
+          <span>PostgreSQL</span>
+          <span class="mono muted" id="txt-pg">—</span>
+        </div>
+        <div class="infra-row">
+          <span class="dot" id="dot-redis"></span>
+          <span>Redis</span>
+          <span class="mono muted" id="txt-redis">—</span>
+        </div>
+        <div class="admin-identity" id="admin-email">—</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 class="page-title" id="page-title">Overview</h1>
+          <span class="pill muted" id="live-inflight-pill">Inflight: 0 / 10</span>
+          <span class="pill muted" id="live-ctx-pill">Active Ctx: 0 / 280K</span>
+        </div>
+        <div class="topbar-right">
+          <div class="segmented" id="window-selector">
+            <button data-hours="1">1h</button>
+            <button data-hours="6">6h</button>
+            <button data-hours="24" class="active">24h</button>
+            <button data-hours="168">7d</button>
+            <button data-hours="720">30d</button>
+          </div>
+          <label class="toggle-inline">
+            <input type="checkbox" id="auto-refresh" checked />
+            <span>Auto 10s</span>
+          </label>
+          <button class="btn btn-secondary" id="btn-refresh">Refresh</button>
+        </div>
+      </header>
+
+      <div class="toast-region" id="toast-region"></div>
+
+      <!-- TAB 01: OVERVIEW -->
+      <section class="tab-panel active" id="tab-overview">
+        <div class="kpi-grid" id="kpi-grid">
+          <div class="kpi-card"><div class="kpi-label">Total Requests</div><div class="kpi-value" id="kpi-reqs">0</div><div class="kpi-sub" id="kpi-reqs-sub">—</div></div>
+          <div class="kpi-card"><div class="kpi-label">Credits Charged</div><div class="kpi-value" id="kpi-credits">0</div><div class="kpi-sub" id="kpi-credits-sub">Cache excluded (0.0x)</div></div>
+          <div class="kpi-card"><div class="kpi-label">Prompt Cache Hit</div><div class="kpi-value" id="kpi-cache">0%</div><div class="kpi-sub" id="kpi-cache-sub">—</div></div>
+          <div class="kpi-card"><div class="kpi-label">Output Tokens</div><div class="kpi-value" id="kpi-out">0</div><div class="kpi-sub" id="kpi-out-sub">—</div></div>
+          <div class="kpi-card"><div class="kpi-label">TTFT (Avg / P95)</div><div class="kpi-value" id="kpi-ttft">0 ms</div><div class="kpi-sub" id="kpi-ttft-sub">—</div></div>
+          <div class="kpi-card"><div class="kpi-label">Active Identities</div><div class="kpi-value" id="kpi-accts">0</div><div class="kpi-sub" id="kpi-accts-sub">—</div></div>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <div class="panel-title">Token &amp; Credit Throughput</div>
+                <div class="panel-sub">Uncached Input vs Cached Prefix vs Output</div>
+              </div>
+              <div class="legend">
+                <span><i class="swatch sw-in"></i>Uncached In</span>
+                <span><i class="swatch sw-cached"></i>Cached</span>
+                <span><i class="swatch sw-out"></i>Output</span>
+              </div>
+            </div>
+            <div class="chart-wrap" id="timeseries-chart"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <div class="panel-title">GPU Worker Telemetry</div>
+                <div class="panel-sub">Live Eke Hive VRAM, experts, and dual-limit load</div>
+              </div>
+            </div>
+            <div id="overview-workers" class="worker-list"></div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <div class="panel-title">Usage by Profile</div>
+              <div class="panel-sub">Aggregated across selected time window</div>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Profile</th>
+                  <th class="num">Requests</th>
+                  <th class="num">Prompt Tokens</th>
+                  <th class="num">Cached Tokens</th>
+                  <th class="num">Output Tokens</th>
+                  <th class="num">Credits</th>
+                  <th class="num">Avg TTFT</th>
+                </tr>
+              </thead>
+              <tbody id="profile-stats-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 02: POLICY & LIMITS -->
+      <section class="tab-panel" id="tab-policy">
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <div class="panel-title">Key Issuance Defaults</div>
+                <div class="panel-sub">Applied immediately when new anonymous identities request a key</div>
+              </div>
+              <button class="btn btn-primary" id="btn-save-global-policy">Save Global Policy</button>
+            </div>
+            <div class="form-grid">
+              <div class="field full">
+                <label>Default Quota Credits (0 = Issued Disabled / No Usage)</label>
+                <div class="input-row">
+                  <input type="number" id="pol-default-quota" min="0" step="100000" />
+                  <div class="preset-row">
+                    <button type="button" class="btn btn-xs" data-quota-preset="0">0 (Block)</button>
+                    <button type="button" class="btn btn-xs" data-quota-preset="1000000">1M</button>
+                    <button type="button" class="btn btn-xs" data-quota-preset="10000000">10M</button>
+                    <button type="button" class="btn btn-xs" data-quota-preset="30000000">30M</button>
+                    <button type="button" class="btn btn-xs" data-quota-preset="100000000">100M</button>
+                  </div>
+                </div>
+              </div>
+              <div class="field">
+                <label>Default Key Status</label>
+                <select id="pol-default-key-status">
+                  <option value="active">active (Immediate)</option>
+                  <option value="disabled">disabled (Manual Approval)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>Default Profile Alias</label>
+                <input type="text" id="pol-default-profile" />
+              </div>
+              <div class="field">
+                <label>Max Keys / Device</label>
+                <input type="number" id="pol-max-keys-dev" min="1" max="50" />
+              </div>
+              <div class="field">
+                <label>Max Devices / Account</label>
+                <input type="number" id="pol-max-devs-acct" min="1" max="100" />
+              </div>
+              <div class="field check-field">
+                <label><input type="checkbox" id="pol-issue-enabled" /> Allow Client Key Issuance (<code>/v1/keys/issue</code>)</label>
+              </div>
+              <div class="field check-field">
+                <label><input type="checkbox" id="pol-require-google" /> Require Google ID Token on Issuance</label>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <div class="panel-title">Context, Thinking Ceiling &amp; Dual Concurrency</div>
+                <div class="panel-sub">Requests exceeding ceiling are clamped to default automatically</div>
+              </div>
+            </div>
+            <div class="form-grid">
+              <div class="field">
+                <label>Global Max Context Length (tokens)</label>
+                <div class="input-row">
+                  <input type="number" id="pol-max-ctx" min="4096" step="4096" />
+                  <div class="preset-row">
+                    <button type="button" class="btn btn-xs" data-ctx-preset="65536">64K</button>
+                    <button type="button" class="btn btn-xs" data-ctx-preset="131072">128K</button>
+                    <button type="button" class="btn btn-xs" data-ctx-preset="262144">256K</button>
+                  </div>
+                </div>
+              </div>
+              <div class="field">
+                <label>Max Thinking Level (Auto-Clamp Ceiling)</label>
+                <select id="pol-max-thinking">
+                  <option value="off">off</option>
+                  <option value="low">low</option>
+                  <option value="medium">medium</option>
+                  <option value="high">high (Default)</option>
+                  <option value="xhigh">xhigh</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>Global Max Concurrent Requests</label>
+                <input type="number" id="pol-max-conc" min="1" max="256" />
+              </div>
+              <div class="field">
+                <label>Global Active Context Budget (tokens)</label>
+                <input type="number" id="pol-max-active-ctx" min="16384" step="10000" />
+              </div>
+              <div class="field">
+                <label>Per-Key Max Concurrent</label>
+                <input type="number" id="pol-per-key-conc" min="1" max="32" />
+              </div>
+              <div class="field">
+                <label>Min Output Reserve (tokens)</label>
+                <input type="number" id="pol-min-reserve" min="16" max="4096" />
+              </div>
+              <div class="field">
+                <label>Uncached Input Rate</label>
+                <input type="number" id="pol-rate-in" min="0" step="0.1" />
+              </div>
+              <div class="field">
+                <label>Cached Input Rate (0.0 = Free)</label>
+                <input type="number" id="pol-rate-cached" min="0" step="0.05" />
+              </div>
+              <div class="field">
+                <label>Output Rate</label>
+                <input type="number" id="pol-rate-out" min="0" step="0.1" />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <div class="panel-title">Inference Profiles</div>
+              <div class="panel-sub">Per-model limits, priority, and automatic clamping parameters</div>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Profile ID</th>
+                  <th>Upstream Model</th>
+                  <th>Max Context</th>
+                  <th>Max Tokens</th>
+                  <th>Max Think Tok</th>
+                  <th>Default / Max Think</th>
+                  <th>Priority</th>
+                  <th>Max Conc</th>
+                  <th>Hanja</th>
+                  <th>Enabled</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody id="profiles-edit-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 03: IDENTITIES & KEYS -->
+      <section class="tab-panel" id="tab-identities">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <div class="panel-title">Anonymous Identities &amp; Keys</div>
+              <div class="panel-sub">Zero-PII ledger — search by account ID, key prefix, hash, or raw device ID (hashed server-side)</div>
+            </div>
+            <div class="toolbar">
+              <input type="search" id="id-search" placeholder="Search account / device / key prefix..." />
+              <select id="id-status-filter">
+                <option value="">All Status</option>
+                <option value="active">active</option>
+                <option value="suspended">suspended</option>
+                <option value="banned">banned</option>
+              </select>
+              <button class="btn btn-secondary" id="btn-id-search">Search</button>
+              <button class="btn btn-primary" id="btn-open-manual-key">+ Issue Manual Key</button>
+            </div>
+          </div>
+
+          <div id="manual-key-banner" class="key-banner hidden"></div>
+
+          <div class="table-wrap">
+            <table class="data-table clickable">
+              <thead>
+                <tr>
+                  <th>Account ID</th>
+                  <th>Auth / Sub Hash</th>
+                  <th>Devices / Platform</th>
+                  <th>Credits Used / Quota</th>
+                  <th class="num">24h Reqs</th>
+                  <th>Status</th>
+                  <th>Last Used</th>
+                  <th>Note</th>
+                </tr>
+              </thead>
+              <tbody id="identities-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 04: WORKERS & NODES -->
+      <section class="tab-panel" id="tab-workers">
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <div class="panel-title">Registered GPU Workers</div>
+                <div class="panel-sub">Upstream Eke Hive endpoints managed across distributed gateway nodes</div>
+              </div>
+            </div>
+            <div id="workers-manage-list" class="worker-list"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <div class="panel-title">Add / Update Worker</div>
+                <div class="panel-sub">Point to local tunnel or remote RTX 5090 / PRO 6000 Eke Hive server</div>
+              </div>
+            </div>
+            <form id="worker-form" class="form-grid">
+              <div class="field">
+                <label>Worker ID</label>
+                <input type="text" id="wf-id" placeholder="gpu-5090-01" required />
+              </div>
+              <div class="field">
+                <label>Display Name</label>
+                <input type="text" id="wf-name" placeholder="RTX 5090 Worker #1" required />
+              </div>
+              <div class="field full">
+                <label>Upstream URL</label>
+                <input type="url" id="wf-url" placeholder="http://10.0.0.11:8434" required />
+              </div>
+              <div class="field">
+                <label>Max Concurrent</label>
+                <input type="number" id="wf-conc" value="10" min="1" max="128" />
+              </div>
+              <div class="field">
+                <label>Max Active Context</label>
+                <input type="number" id="wf-ctx" value="280000" min="16384" step="10000" />
+              </div>
+              <div class="field">
+                <label>Weight</label>
+                <input type="number" id="wf-weight" value="100" min="1" max="1000" />
+              </div>
+              <div class="field">
+                <label>Region / Tag</label>
+                <input type="text" id="wf-region" value="remote" />
+              </div>
+              <div class="field check-field full">
+                <label><input type="checkbox" id="wf-enabled" checked /> Enabled in Routing Pool</label>
+              </div>
+              <div class="field full">
+                <button type="submit" class="btn btn-primary">Save Worker</button>
+              </div>
+            </form>
+
+            <div class="divider"></div>
+            <div class="panel-title" style="margin-bottom:8px;">Active Gateway Nodes (Redis Heartbeat)</div>
+            <div id="active-nodes-list" class="node-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 05: LEDGER -->
+      <section class="tab-panel" id="tab-ledger">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <div class="panel-title">Request Ledger (Zero-PII Metadata)</div>
+              <div class="panel-sub">No prompt or response text is ever recorded</div>
+            </div>
+            <div class="toolbar">
+              <select id="led-status">
+                <option value="">All Status</option>
+                <option value="ok">ok</option>
+                <option value="cancelled">cancelled</option>
+                <option value="quota_exceeded">quota_exceeded</option>
+                <option value="rate_limited">rate_limited</option>
+                <option value="context_exceeded">context_exceeded</option>
+                <option value="error">error</option>
+              </select>
+              <select id="led-profile">
+                <option value="">All Profiles</option>
+                <option value="qwen4-assistant">qwen4-assistant</option>
+                <option value="qwen4-summary">qwen4-summary</option>
+                <option value="qwen4-dev">qwen4-dev</option>
+              </select>
+              <input type="search" id="led-account" placeholder="Filter account_id..." />
+              <button class="btn btn-secondary" id="btn-led-search">Filter</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Account / Device</th>
+                  <th>Profile / Worker</th>
+                  <th>Thinking</th>
+                  <th class="num">Input (Cached)</th>
+                  <th class="num">Output</th>
+                  <th class="num">Credits</th>
+                  <th class="num">TTFT / Total</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="ledger-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- IDENTITY INSPECTOR DRAWER -->
+  <div class="drawer-backdrop hidden" id="drawer-backdrop"></div>
+  <aside class="drawer hidden" id="identity-drawer">
+    <div class="drawer-head">
+      <div>
+        <div class="drawer-title mono" id="drw-account-id">—</div>
+        <div class="panel-sub" id="drw-account-meta">—</div>
+      </div>
+      <button class="btn btn-secondary" id="btn-close-drawer">Close</button>
+    </div>
+    <div class="drawer-body" id="drawer-body"></div>
+  </aside>
+
+  <!-- MANUAL KEY MODAL -->
+  <div class="modal-backdrop hidden" id="modal-manual-key">
+    <div class="modal">
+      <div class="modal-head">
+        <div class="panel-title">Issue Manual API Key</div>
+        <button class="btn btn-xs" id="btn-close-modal">Close</button>
+      </div>
+      <form id="manual-key-form" class="form-grid" style="margin-top:12px;">
+        <div class="field full">
+          <label>Initial Quota Credits (0 = Disabled until funded)</label>
+          <input type="number" id="mk-quota" value="30000000" min="0" step="1000000" />
+        </div>
+        <div class="field full">
+          <label>Key Label (non-PII)</label>
+          <input type="text" id="mk-label" value="admin-issued" maxlength="64" />
+        </div>
+        <div class="field full">
+          <label>Anonymous Note (non-PII tag)</label>
+          <input type="text" id="mk-note" placeholder="e.g. qa-device-01" maxlength="120" />
+        </div>
+        <div class="field full" style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+          <button type="button" class="btn btn-secondary" id="btn-cancel-modal">Cancel</button>
+          <button type="submit" class="btn btn-primary">Create Key</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/admin/static/admin.js?v=3"></script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+[Unit]
+Description=Eke Hive Gateway — OpenAI-compatible API gateway, credit ledger & admin console
+After=network.target postgresql.service redis-server.service
+Wants=postgresql.service redis-server.service
+
+[Service]
+Type=simple
+User=gateway
+Group=gateway
+WorkingDirectory=/opt/eke-hive-gateway
+EnvironmentFile=/opt/eke-hive-gateway/.env
+ExecStart=/opt/eke-hive-gateway/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8098 --workers 1 --proxy-headers --forwarded-allow-ips=127.0.0.1
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,603 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+import uuid
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport
+
+from app.config import Settings
+from app.main import AuditLogMiddleware, create_app
+from app.policy import apply_request_policy, compute_credits, estimate_prompt_tokens
+from app.redis_store import RedisStore
+from app.security import (
+    extract_client_ip_from_headers,
+    hash_identity,
+    sign_issue_request,
+    verify_issue_hmac,
+)
+
+RUN_INTEGRATION = os.getenv("EHG_RUN_INTEGRATION_TESTS") == "1"
+TEST_ADMIN_EMAIL = "admin@example.com"
+TEST_PEPPER = "test-pepper-0123456789abcdef0123456789abcdef"
+TEST_HMAC_SECRET = "test-hmac-0123456789abcdef0123456789abcdef"
+
+
+def _make_integration_settings(tmp_path) -> Settings:
+    """Build isolated Settings for integration tests using explicit env vars or local .env DB/Redis."""
+    base = Settings()
+    return Settings(
+        _env_file=None,
+        database_url=os.getenv("DATABASE_URL", base.database_url),
+        redis_url=os.getenv("REDIS_URL", base.redis_url),
+        gateway_node_id="test-node-1",
+        gateway_public_url="https://gateway.example.com",
+        default_upstream_url="http://127.0.0.1:8001",
+        default_worker_id="worker-test-1",
+        default_worker_name="Test Worker",
+        identity_pepper=TEST_PEPPER,
+        key_issue_hmac_secret=TEST_HMAC_SECRET,
+        key_issue_require_hmac=True,
+        admin_allowed_email=TEST_ADMIN_EMAIL,
+        admin_trust_proxy_email=True,
+        admin_internal_token="test-admin-token-0123456789abcdef",
+        log_dir=str(tmp_path / "logs"),
+    )
+
+
+def test_policy_clamping_and_credit_math():
+    profile = {
+        "profile_id": "qwen4-assistant",
+        "upstream_model": "qwen4-35b-a3b",
+        "max_context_length": 262_144,
+        "max_tokens": 32_768,
+        "max_thinking_tokens": 16_384,
+        "default_thinking_level": "high",
+        "max_thinking_level": "high",
+        "priority": 0,
+        "hanja_filter": True,
+        "max_concurrent": 10,
+    }
+    rs = {
+        "max_context_length": 262_144,
+        "max_thinking_level": "high",
+        "credit_rates": {"uncached_input": 1.0, "cached_input": 0.0, "output": 1.0},
+        "concurrency_limits": {"min_reserve_output_tokens": 128},
+    }
+
+    # 1) xhigh request -> clamped to high; max_tokens 99999 -> clamped to 32768; client priority stripped
+    body = {
+        "model": "qwen4-assistant",
+        "messages": [{"role": "user", "content": "Hello"}],
+        "reasoning_effort": "xhigh",
+        "max_tokens": 99999,
+        "priority": -99,
+    }
+    eff, err = apply_request_policy(body, profile, rs, {}, available_credits=30_000_000, quota_credits=30_000_000)
+    assert err is None
+    assert eff is not None
+    assert eff.thinking_requested == "xhigh"
+    assert eff.thinking_applied == "high"
+    assert eff.thinking_clamped is True
+    assert eff.effective_max_tokens == 32_768
+    assert eff.max_tokens_clamped is True
+    assert eff.effective_max_thinking_tokens == 16_384
+    assert eff.transformed_body["reasoning_effort"] == "high"
+    assert eff.transformed_body["priority"] == 0
+    assert "hanja_filter" not in eff.transformed_body
+
+    # Profile with hanja_filter=False explicitly passes hanja_filter=False
+    dev_profile = {**profile, "profile_id": "qwen4-dev", "hanja_filter": False}
+    eff_dev, err_dev = apply_request_policy(body, dev_profile, rs, {}, available_credits=30_000_000, quota_credits=30_000_000)
+    assert err_dev is None and eff_dev is not None
+    assert eff_dev.transformed_body.get("hanja_filter") is False
+
+    # 2) quota=0 -> 402
+    eff2, err2 = apply_request_policy(body, profile, rs, {}, available_credits=0, quota_credits=0)
+    assert eff2 is None
+    assert err2 is not None and err2[0] == 402
+
+    # 3) context > 256K -> 400 context_length_exceeded
+    huge_body = {"model": "qwen4-assistant", "messages": [{"role": "user", "content": "A" * 1_000_000}]}
+    eff3, err3 = apply_request_policy(huge_body, profile, rs, {}, available_credits=30_000_000, quota_credits=30_000_000)
+    assert eff3 is None
+    assert err3 is not None and err3[0] == 400 and err3[1] == "context_length_exceeded"
+
+    # 3b) ASCII/JSON tool schema should not over-estimate by +50% (mixed with non-ASCII CJK text)
+    tools_sample = [
+        {
+            "type": "function",
+            "function": {
+                "name": f"tool_{i}",
+                "description": "Execute browser click or read DOM element by selector",
+                "parameters": {"type": "object", "properties": {"selector": {"type": "string"}}, "required": ["selector"]},
+            },
+        }
+        for i in range(25)
+    ]
+    cjk_greeting = "\uc548\ub155\ud558\uc138\uc694"
+    est_tools = estimate_prompt_tokens({"messages": [{"role": "user", "content": cjk_greeting}], "tools": tools_sample})
+    assert 1300 <= est_tools <= 2100
+
+    # 4) Credit math: cached tokens excluded (0.0x)
+    charged = compute_credits(prompt_tokens=10_000, cached_tokens=8_000, completion_tokens=500, rates=rs["credit_rates"])
+    assert charged == 2_500
+
+
+def test_hmac_signing_and_hashing():
+    secret = TEST_HMAC_SECRET
+    ts = str(int(time.time()))
+    body = b'{"device_id":"dev-1234"}'
+    sig = sign_issue_request(secret, ts, body)
+    assert verify_issue_hmac(secret, ts, body, sig) is True
+    assert verify_issue_hmac(secret, ts, body + b"x", sig) is False
+    assert verify_issue_hmac(secret, str(int(time.time()) - 999), body, sig) is False
+    assert verify_issue_hmac("", ts, body, sig) is False
+
+    h1 = hash_identity(TEST_PEPPER, "device", "dev-1234")
+    assert "dev-1234" not in h1 and len(h1) == 64
+
+
+def test_security_validation_and_client_ip_spoofing():
+    # Missing secrets fail startup validation unless allow_insecure_defaults=True
+    weak = Settings(_env_file=None)
+    with pytest.raises(RuntimeError):
+        weak.validate_security()
+
+    # Placeholder secrets also fail
+    placeholder = Settings(
+        _env_file=None,
+        identity_pepper="CHANGE_ME_1234567890",
+        key_issue_hmac_secret="REPLACE_OK_1234567890",
+        admin_allowed_email=TEST_ADMIN_EMAIL,
+    )
+    with pytest.raises(RuntimeError):
+        placeholder.validate_security()
+
+    # Strong secrets + admin email pass
+    strong = Settings(
+        _env_file=None,
+        identity_pepper=TEST_PEPPER,
+        key_issue_hmac_secret=TEST_HMAC_SECRET,
+        admin_allowed_email="admin@example.com, ops@example.com",
+    )
+    strong.validate_security()
+    assert strong.admin_allowed_email_set == {"admin@example.com", "ops@example.com"}
+
+    # Client IP extraction must ignore client-spoofed leftmost X-Forwarded-For
+    ip_xff = extract_client_ip_from_headers(
+        {"x-forwarded-for": "1.2.3.4, 203.0.113.9"},
+        peer_ip="127.0.0.1",
+        trust_proxy_headers=True,
+    )
+    assert ip_xff == "203.0.113.9"
+
+    ip_real = extract_client_ip_from_headers(
+        {"x-forwarded-for": "1.2.3.4, 203.0.113.9", "x-real-ip": "198.51.100.7"},
+        peer_ip="127.0.0.1",
+        trust_proxy_headers=True,
+    )
+    assert ip_real == "198.51.100.7"
+
+    ip_untrusted = extract_client_ip_from_headers(
+        {"x-forwarded-for": "1.2.3.4", "x-real-ip": "198.51.100.7"},
+        peer_ip="198.51.100.99",
+        trust_proxy_headers=False,
+    )
+    assert ip_untrusted == "198.51.100.99"
+
+
+@pytest.mark.asyncio
+async def test_body_size_limit_middleware():
+    mini = FastAPI()
+
+    @mini.post("/echo")
+    async def echo():
+        return {"ok": True}
+
+    mini.add_middleware(AuditLogMiddleware, node_id="test", max_body_bytes=64, trust_proxy_headers=False)
+    async with httpx.AsyncClient(transport=ASGITransport(app=mini), base_url="http://testserver") as client:
+        r_ok = await client.post("/echo", content=b"x" * 32)
+        assert r_ok.status_code == 200
+        r_big = await client.post("/echo", content=b"x" * 128)
+        assert r_big.status_code == 413
+        assert r_big.json()["error"]["code"] == "payload_too_large"
+
+
+@pytest.mark.skipif(not RUN_INTEGRATION, reason="Set EHG_RUN_INTEGRATION_TESTS=1 to run Redis/PostgreSQL tests")
+@pytest.mark.asyncio
+async def test_redis_dual_concurrency_lua():
+    base = Settings()
+    redis_url = os.getenv("REDIS_URL", base.redis_url)
+    rds = RedisStore(redis_url, slot_ttl_s=30)
+    await rds.connect()
+    wid = f"test-w-{uuid.uuid4().hex[:8]}"
+    kid = f"test-k-{uuid.uuid4().hex[:8]}"
+    try:
+        ok1, _, w1, c1 = await rds.acquire_slot(
+            req_id="r1", worker_id=wid, profile_id="p1", key_id=kid,
+            est_ctx=150_000, worker_max=4, ctx_max=200_000, profile_max=4, key_max=2, global_max=10,
+        )
+        assert ok1 is True and w1 == 1 and c1 == 150_000
+
+        ok2, r2, _, _ = await rds.acquire_slot(
+            req_id="r2", worker_id=wid, profile_id="p1", key_id=kid,
+            est_ctx=80_000, worker_max=4, ctx_max=200_000, profile_max=4, key_max=2, global_max=10,
+        )
+        assert ok2 is False and r2 == "active_context_budget"
+
+        ok3, _, w3, c3 = await rds.acquire_slot(
+            req_id="r3", worker_id=wid, profile_id="p1", key_id=kid,
+            est_ctx=40_000, worker_max=4, ctx_max=200_000, profile_max=4, key_max=2, global_max=10,
+        )
+        assert ok3 is True and w3 == 2 and c3 == 190_000
+
+        ok4, r4, _, _ = await rds.acquire_slot(
+            req_id="r4", worker_id=wid, profile_id="p1", key_id=kid,
+            est_ctx=100, worker_max=4, ctx_max=200_000, profile_max=4, key_max=2, global_max=10,
+        )
+        assert ok4 is False and r4 == "per_key_concurrency"
+    finally:
+        await rds.release_slot(req_id="r1", worker_id=wid, profile_id="p1", key_id=kid)
+        await rds.release_slot(req_id="r3", worker_id=wid, profile_id="p1", key_id=kid)
+        await rds.close()
+
+
+@pytest.mark.skipif(not RUN_INTEGRATION, reason="Set EHG_RUN_INTEGRATION_TESTS=1 to run Redis/PostgreSQL tests")
+@pytest.mark.asyncio
+async def test_end_to_end_gateway_flow(tmp_path):
+    cfg = _make_integration_settings(tmp_path)
+    app = create_app(cfg)
+    captured_upstream_bodies: list[dict] = []
+
+    async def mock_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/health"):
+            return httpx.Response(200, json={"ok": True, "state": "ready", "daemon": {"sessions": 1, "resident": 10240, "slots": 10240}})
+        body = json.loads(req.content.decode("utf-8"))
+        captured_upstream_bodies.append(body)
+        if body.get("stream"):
+            sse = (
+                'data: {"id":"cmpl-1","choices":[{"index":0,"delta":{"content":"Hi"}}]}\n\n'
+                'data: {"id":"cmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],'
+                '"usage":{"prompt_tokens":1000,"completion_tokens":200,"prompt_tokens_details":{"cached_tokens":700}}}\n\n'
+                "data: [DONE]\n\n"
+            )
+            return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+        return httpx.Response(
+            200,
+            json={
+                "id": "cmpl-2",
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5000, "completion_tokens": 300, "prompt_tokens_details": {"cached_tokens": 4000}},
+            },
+        )
+
+    admin_hdrs = {"X-Forwarded-Email": TEST_ADMIN_EMAIL}
+    dev_id = f"pytest-dev-{uuid.uuid4().hex[:12]}"
+    created_account_id = None
+
+    async with app.router.lifespan_context(app):
+        await app.state.gw.http_client.aclose()
+        app.state.gw.http_client = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
+
+        transport = ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            # 1) Admin guard check (email & internal token)
+            r_noauth = await client.get("/admin/api/me")
+            assert r_noauth.status_code == 403
+            r_wrong = await client.get("/admin/api/me", headers={"X-Forwarded-Email": "other@example.com"})
+            assert r_wrong.status_code == 403
+            r_ok = await client.get("/admin/api/me", headers=admin_hdrs)
+            assert r_ok.status_code == 200 and r_ok.json()["email"] == TEST_ADMIN_EMAIL
+
+            # 1b) Admin input validation rejects invalid worker URL & account status
+            r_bad_w = await client.put(
+                "/admin/api/workers/bad-w",
+                headers=admin_hdrs,
+                json={"name": "Bad", "upstream_url": "ftp://invalid"},
+            )
+            assert r_bad_w.status_code == 400
+
+            # 1c) Admin SPA URL routes
+            for spa_path in ("/admin", "/admin/overview", "/admin/policy", "/admin/identities", "/admin/workers", "/admin/ledger", "/admin/identities/acc_dummy"):
+                r_spa = await client.get(spa_path, headers=admin_hdrs)
+                assert r_spa.status_code == 200 and "text/html" in r_spa.headers.get("content-type", "")
+            r_404 = await client.get("/admin/nonexistent-tab", headers=admin_hdrs)
+            assert r_404.status_code == 404
+
+            orig_policy = (await client.get("/admin/api/policy", headers=admin_hdrs)).json()["runtime_settings"]
+
+            try:
+                # 2) Set default_quota_credits = 0 (blocked by default)
+                await client.put("/admin/api/policy", headers=admin_hdrs, json={"default_quota_credits": 0})
+
+                issue_payload = json.dumps({"device_id": dev_id, "platform": "android", "app_version": "1.0.0"}).encode()
+                ts = str(int(time.time()))
+                sig = sign_issue_request(cfg.key_issue_hmac_secret, ts, issue_payload)
+                r_issue = await client.post(
+                    "/v1/keys/issue",
+                    content=issue_payload,
+                    headers={"Content-Type": "application/json", "X-Issue-Timestamp": ts, "X-Issue-Signature": sig},
+                )
+                assert r_issue.status_code == 200
+                issued = r_issue.json()
+                api_key = issued["api_key"]
+                created_account_id = issued["account_id"]
+                assert issued["quota_credits"] == 0
+
+                # 3) Inference with quota=0 -> 402
+                r_402 = await client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json={"model": "qwen4-assistant", "messages": [{"role": "user", "content": "test"}]},
+                )
+                assert r_402.status_code == 402
+
+                # 4) Admin grants 30,000,000 credits to this anonymous account
+                r_patch = await client.patch(
+                    f"/admin/api/identities/{created_account_id}",
+                    headers=admin_hdrs,
+                    json={"quota_credits": 30_000_000},
+                )
+                assert r_patch.status_code == 200
+
+                # Invalid status rejected
+                r_bad_st = await client.patch(
+                    f"/admin/api/identities/{created_account_id}",
+                    headers=admin_hdrs,
+                    json={"status": "not_a_status"},
+                )
+                assert r_bad_st.status_code == 400
+
+                # 5) Non-stream request with xhigh -> clamped to high; cached=4000 excluded -> charged 1300
+                r_chat = await client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json={
+                        "model": "qwen4-assistant",
+                        "messages": [{"role": "user", "content": "hello"}],
+                        "reasoning_effort": "xhigh",
+                        "max_tokens": 50000,
+                    },
+                )
+                assert r_chat.status_code == 200
+                assert r_chat.headers.get("X-Gateway-Thinking-Applied") == "high"
+                assert r_chat.headers.get("X-Gateway-Thinking-Clamped") == "true"
+                assert captured_upstream_bodies[-1]["reasoning_effort"] == "high"
+                assert captured_upstream_bodies[-1]["max_tokens"] == 32_768
+                assert captured_upstream_bodies[-1]["max_thinking_tokens"] == 16_384
+
+                me1 = (await client.get("/v1/me", headers={"Authorization": f"Bearer {api_key}"})).json()
+                assert me1["credits"]["used"] == 1300
+                assert me1["credits"]["remaining"] == 30_000_000 - 1300
+
+                # 6) Stream request -> charged (1000-700)+200 = 500 -> total used = 1800
+                r_stream = await client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json={"model": "qwen4-assistant", "messages": [{"role": "user", "content": "stream"}], "stream": True},
+                )
+                assert r_stream.status_code == 200
+                assert "data: [DONE]" in r_stream.text
+                me2 = (await client.get("/v1/me", headers={"Authorization": f"Bearer {api_key}"})).json()
+                assert me2["credits"]["used"] == 1800
+
+                # 7) Grant reset ticket & redeem atomically (used -> 0, second redeem -> 404)
+                tkt = (await client.post(
+                    f"/admin/api/identities/{created_account_id}/tickets",
+                    headers=admin_hdrs,
+                    json={"credit_amount": 0},
+                )).json()["ticket"]
+                r_red1 = await client.post(f"/v1/tickets/{tkt['ticket_id']}/redeem", headers={"Authorization": f"Bearer {api_key}"})
+                assert r_red1.status_code == 200 and r_red1.json()["used_credits"] == 0
+                r_red2 = await client.post(f"/v1/tickets/{tkt['ticket_id']}/redeem", headers={"Authorization": f"Bearer {api_key}"})
+                assert r_red2.status_code == 404
+
+                # 8) Verify zero-PII: raw device_id never appears in DB identity detail
+                detail = (await client.get(f"/admin/api/identities/{created_account_id}", headers=admin_hdrs)).json()
+                assert dev_id not in json.dumps(detail)
+                found = (await client.get(f"/admin/api/identities?q={dev_id}", headers=admin_hdrs)).json()
+                assert found["total"] == 1 and found["items"][0]["account_id"] == created_account_id
+
+                # 9) Verify structured JSONL logs and Zero-PII
+                req_log = (tmp_path / "logs" / "requests.jsonl").read_text(encoding="utf-8")
+                err_log = (tmp_path / "logs" / "errors.jsonl").read_text(encoding="utf-8")
+                assert '"event":"chat.recv"' in req_log
+                assert '"event":"chat.done"' in req_log
+                assert '"event":"keys.issue"' in req_log
+                assert '"event":"admin.action"' in req_log
+                assert '"error_code":"quota_exceeded"' in err_log
+                assert dev_id not in req_log
+                assert api_key not in req_log
+                assert "hello" not in req_log
+            finally:
+                await client.put("/admin/api/policy", headers=admin_hdrs, json={"default_quota_credits": orig_policy["default_quota_credits"]})
+                if created_account_id:
+                    async with app.state.gw.db.pool.acquire() as conn:
+                        await conn.execute("DELETE FROM usage_ledger WHERE account_id = $1", created_account_id)
+                        await conn.execute("DELETE FROM accounts WHERE account_id = $1", created_account_id)
+                async with app.state.gw.db.pool.acquire() as conn:
+                    await conn.execute("DELETE FROM workers WHERE worker_id = $1", cfg.default_worker_id)
+
+
+@pytest.mark.skipif(not RUN_INTEGRATION, reason="Set EHG_RUN_INTEGRATION_TESTS=1 to run Redis/PostgreSQL tests")
+@pytest.mark.asyncio
+async def test_stream_early_disconnect_still_settles_credits(tmp_path):
+    """Simulate a client closing the stream right after receiving data: [DONE]."""
+    cfg = _make_integration_settings(tmp_path)
+    app = create_app(cfg)
+
+    class SlowEofStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield (
+                b'data: {"id":"cmpl-early","choices":[{"index":0,"delta":{"content":"Hi"}}]}\n\n'
+                b'data: {"id":"cmpl-early","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],'
+                b'"usage":{"prompt_tokens":2000,"completion_tokens":100,"prompt_tokens_details":{"cached_tokens":1500}}}\n\n'
+                b"data: [DONE]\n\n"
+            )
+            await asyncio.sleep(0.2)
+
+    async def mock_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/health"):
+            return httpx.Response(200, json={"ok": True, "state": "ready"})
+        return httpx.Response(200, stream=SlowEofStream(), headers={"content-type": "text/event-stream"})
+
+    created_account_id = None
+    async with app.router.lifespan_context(app):
+        await app.state.gw.http_client.aclose()
+        app.state.gw.http_client = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
+
+        manual = await app.state.gw.db.create_manual_account_and_key(
+            quota_credits=1_000_000, note="disconnect-test", label="disconnect-test"
+        )
+        created_account_id = manual["account_id"]
+        api_key = manual["api_key"]
+
+        try:
+            body_bytes = json.dumps(
+                {"model": "qwen4-assistant", "messages": [{"role": "user", "content": "hi"}], "stream": True}
+            ).encode()
+            disconnected = asyncio.Event()
+            body_sent = False
+
+            async def receive():
+                nonlocal body_sent
+                if not body_sent:
+                    body_sent = True
+                    return {"type": "http.request", "body": body_bytes, "more_body": False}
+                await disconnected.wait()
+                return {"type": "http.disconnect"}
+
+            async def send(msg):
+                if msg.get("type") == "http.response.body" and b"data: [DONE]" in (msg.get("body") or b""):
+                    disconnected.set()
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.3"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/v1/chat/completions",
+                "raw_path": b"/v1/chat/completions",
+                "query_string": b"",
+                "headers": [
+                    (b"authorization", f"Bearer {api_key}".encode()),
+                    (b"content-type", b"application/json"),
+                ],
+                "client": ("127.0.0.1", 12345),
+                "server": ("127.0.0.1", 8098),
+            }
+            await app(scope, receive, send)
+
+            detail = await app.state.gw.db.get_identity_detail(created_account_id)
+            assert detail is not None
+            assert detail["account"]["used_credits"] == 600
+            assert detail["account"]["reserved_credits"] == 0
+            ledger = await app.state.gw.db.list_ledger(account_id=created_account_id, limit=5)
+            assert ledger["total"] == 1
+            assert ledger["items"][0]["status"] == "ok"
+            assert ledger["items"][0]["credits_charged"] == 600
+        finally:
+            if created_account_id:
+                async with app.state.gw.db.pool.acquire() as conn:
+                    await conn.execute("DELETE FROM usage_ledger WHERE account_id = $1", created_account_id)
+                    await conn.execute("DELETE FROM accounts WHERE account_id = $1", created_account_id)
+            async with app.state.gw.db.pool.acquire() as conn:
+                await conn.execute("DELETE FROM workers WHERE worker_id = $1", cfg.default_worker_id)
+
+
+@pytest.mark.skipif(not RUN_INTEGRATION, reason="Set EHG_RUN_INTEGRATION_TESTS=1 to run Redis/PostgreSQL tests")
+@pytest.mark.asyncio
+async def test_idempotent_settlement_and_orphan_reservation_reaper(tmp_path):
+    """Verify double-settlement cannot double-charge and expired orphan reservations are reaped."""
+    cfg = _make_integration_settings(tmp_path)
+    app = create_app(cfg)
+    created_account_id = None
+
+    async with app.router.lifespan_context(app):
+        db = app.state.gw.db
+        manual = await db.create_manual_account_and_key(quota_credits=100_000, note="idem-test", label="idem-test")
+        created_account_id = manual["account_id"]
+        key_id = manual["key_id"]
+
+        try:
+            # 1) Idempotent settlement: calling settle twice with same request_id charges only once
+            req1 = f"req_idem_{uuid.uuid4().hex[:10]}"
+            ok, rem = await db.reserve_credits(
+                request_id=req1,
+                account_id=created_account_id,
+                amount=10_000,
+                key_id=key_id,
+                device_id_hash=None,
+                node_id="test-node",
+                ttl_s=600,
+            )
+            assert ok is True and rem == 90_000
+
+            for _ in range(2):
+                await db.settle_credits_and_log(
+                    request_id=req1,
+                    node_id="test-node",
+                    worker_id="w1",
+                    account_id=created_account_id,
+                    device_id_hash=None,
+                    key_id=key_id,
+                    profile_id="qwen4-assistant",
+                    requested_model="qwen4-assistant",
+                    prompt_tokens=1000,
+                    cached_tokens=0,
+                    completion_tokens=200,
+                    credits_reserved=10_000,
+                    credits_charged=1200,
+                    thinking_requested="high",
+                    thinking_applied="high",
+                    max_tokens_applied=32768,
+                    status="ok",
+                    http_status=200,
+                    ttft_ms=10,
+                    latency_ms=20,
+                )
+            d1 = await db.get_identity_detail(created_account_id)
+            assert d1 is not None
+            assert d1["account"]["used_credits"] == 1200
+            assert d1["account"]["reserved_credits"] == 0
+
+            # 2) Orphaned reservation reaper: simulate expired reservation left after crash
+            req2 = f"req_orphan_{uuid.uuid4().hex[:10]}"
+            ok2, _ = await db.reserve_credits(
+                request_id=req2,
+                account_id=created_account_id,
+                amount=25_000,
+                key_id=key_id,
+                device_id_hash=None,
+                node_id="test-node",
+                ttl_s=60,
+            )
+            assert ok2 is True
+            async with db.pool.acquire() as conn:
+                await conn.execute(
+                    "UPDATE credit_reservations SET expires_at = NOW() - INTERVAL '5 seconds' WHERE request_id = $1",
+                    req2,
+                )
+
+            reaped = await db.reap_expired_reservations(limit=50)
+            assert any(r["request_id"] == req2 and r["amount"] == 25_000 for r in reaped)
+
+            d2 = await db.get_identity_detail(created_account_id)
+            assert d2 is not None
+            assert d2["account"]["reserved_credits"] == 0
+            assert d2["account"]["used_credits"] == 1200
+        finally:
+            if created_account_id:
+                async with db.pool.acquire() as conn:
+                    await conn.execute("DELETE FROM usage_ledger WHERE account_id = $1", created_account_id)
+                    await conn.execute("DELETE FROM accounts WHERE account_id = $1", created_account_id)
+            async with db.pool.acquire() as conn:
+                await conn.execute("DELETE FROM workers WHERE worker_id = $1", cfg.default_worker_id)
