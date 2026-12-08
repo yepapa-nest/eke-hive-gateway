@@ -307,12 +307,16 @@
         goods.push(`Success ${s.success_rate_pct}% (${fmtNum(totalReqs)} reqs)`);
       }
 
-      if (Number(s.p95_ttft_ms || 0) >= 5000) {
-        risks.push(`P95 TTFT degraded (${fmtDurationMs(s.p95_ttft_ms)})`);
-      } else if (Number(s.p95_ttft_ms || 0) >= 2000) {
-        watches.push(`P95 TTFT elevated (${fmtDurationMs(s.p95_ttft_ms)})`);
-      } else if (Number(s.p95_ttft_ms || 0) > 0) {
-        goods.push(`P95 TTFT ${fmtDurationMs(s.p95_ttft_ms)}`);
+      const p95Ttft = Number(s.p95_ttft_ms || 0);
+      const avgPrefillTps = Number(s.avg_prefill_tps || 0);
+      const prefillHealthy = avgPrefillTps >= 8000;
+      if (p95Ttft >= 10000 || (p95Ttft >= 5000 && !prefillHealthy)) {
+        risks.push(`P95 TTFT degraded (${fmtDurationMs(p95Ttft)})`);
+      } else if (p95Ttft >= 5000 || (p95Ttft >= 2000 && !prefillHealthy)) {
+        watches.push(`P95 TTFT elevated (${fmtDurationMs(p95Ttft)})`);
+      } else if (p95Ttft > 0) {
+        const pfTag = p95Ttft >= 2000 && avgPrefillTps > 0 ? ` · prefill ${(avgPrefillTps / 1000).toFixed(1)}K/s` : "";
+        goods.push(`P95 TTFT ${fmtDurationMs(p95Ttft)}${pfTag}`);
       }
 
       if (Number(s.p95_latency_ms || 0) >= 30000) {
