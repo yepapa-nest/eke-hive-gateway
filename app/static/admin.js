@@ -1,8 +1,8 @@
 (() => {
   const i18n = window.EHG_I18N || {
+    t: (k) => k,
     getLang: () => "en",
     setLang: (l) => l,
-    t: (k) => k,
     applyStatic: () => {},
   };
   const t = (key, vars) => i18n.t(key, vars);
@@ -15,9 +15,8 @@
     lastOverview: null,
     lastPolicy: null,
     lastIdentities: null,
-    lastDrawer: null,
+    lastDrawerDetail: null,
     lastLedger: null,
-    lastIssuedKey: null,
     timer: null,
     selectedAccount: null,
   };
@@ -141,7 +140,8 @@
     document.querySelectorAll(".tab-panel").forEach((p) => {
       p.classList.toggle("active", p.id === `tab-${tab}`);
     });
-    const title = TAB_TITLE_KEYS[tab] ? t(TAB_TITLE_KEYS[tab]) : tab;
+    const key = TAB_TITLE_KEYS[tab];
+    const title = key ? t(key) : tab;
     $("page-title").textContent = title;
     document.title = `${title} — ${t("app_title_suffix")}`;
   }
@@ -213,27 +213,31 @@
     });
   });
 
+  // Language switcher (auto-detected from browser; manual click persists to localStorage)
   function rerenderForLanguage() {
     setActiveTabUI(state.tab);
-    if (state.lastOverview) renderOverviewData(state.lastOverview);
+    if (state.lastOverview) {
+      renderOverviewData(state.lastOverview);
+    } else {
+      $("live-inflight-pill").textContent = t("pill_inflight", { cur: 0, max: 10 });
+      $("live-ctx-pill").textContent = t("pill_active_ctx", { cur: 0, max: "280K" });
+    }
     if (state.lastPolicy) renderPolicyData(state.lastPolicy);
     if (state.lastIdentities) renderIdentitiesData(state.lastIdentities);
-    if (state.lastIssuedKey) renderManualKeyBanner(state.lastIssuedKey);
-    if (state.selectedAccount && state.lastDrawer) renderIdentityDrawerData(state.lastDrawer);
+    if (state.selectedAccount && state.lastDrawerDetail) {
+      renderIdentityDrawer(state.selectedAccount, state.lastDrawerDetail);
+    }
     if (state.lastLedger) renderLedgerData(state.lastLedger);
   }
 
-  const langSwitcher = $("lang-switcher");
-  if (langSwitcher) {
-    langSwitcher.addEventListener("click", (e) => {
-      const btn = e.target.closest("button[data-lang]");
-      if (!btn) return;
-      const targetLang = btn.dataset.lang;
-      if (targetLang === i18n.getLang()) return;
-      i18n.setLang(targetLang, { persist: true });
+  document.querySelectorAll("#lang-switcher button[data-lang]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.lang;
+      if (!next || next === i18n.getLang()) return;
+      i18n.setLang(next, { persist: true });
       rerenderForLanguage();
     });
-  }
+  });
 
   function setupAutoRefresh() {
     if (state.timer) clearInterval(state.timer);
@@ -257,7 +261,6 @@
     try {
       const me = await api("/admin/api/me");
       $("admin-email").textContent = me.email || "—";
-      $("node-meta").removeAttribute("data-i18n");
       $("node-meta").textContent = `${me.node_id} · ${me.role}`;
     } catch (_) {}
   }
@@ -489,12 +492,7 @@
 
       series.forEach((d, idx) => {
         const x = xFor(idx);
-        const tip = [
-          esc(d.ts),
-          esc(t("tip_requests", { n: fmtNum(d.requests), nonok: fmtNum(d.non_ok_requests) })),
-          esc(t("tip_decode", { tps: (d.avg_decode_tps ?? 0).toFixed(1) })),
-          esc(t("tip_avg_ttft", { ms: Math.round(d.avg_ttft_ms || 0) })),
-        ].join("\n");
+        const tip = `${esc(d.ts)}\n${esc(t("tip_requests", { n: fmtNum(d.requests), nonok: fmtNum(d.non_ok_requests) }))}\n${esc(t("tip_decode", { tps: (d.avg_decode_tps ?? 0).toFixed(1) }))}\n${esc(t("tip_avg_ttft", { ms: Math.round(d.avg_ttft_ms || 0) }))}`;
         shapes += `<circle cx="${x.toFixed(1)}" cy="${yTps(d.avg_decode_tps).toFixed(1)}" r="3.2" fill="#059669"><title>${tip}</title></circle>`;
         shapes += `<circle cx="${x.toFixed(1)}" cy="${yTtft(d.avg_ttft_ms).toFixed(1)}" r="3" fill="#d97706"><title>${tip}</title></circle>`;
         if ((d.non_ok_requests || 0) > 0) {
@@ -528,11 +526,7 @@
       const hIn = ((d.uncached_input || 0) / maxVal) * plotH;
       const hCa = ((d.cached_input || 0) / maxVal) * plotH;
       const hOut = ((d.output_tokens || 0) / maxVal) * plotH;
-      const extra = "\n" + esc(t("tip_extra", {
-        n: fmtNum(d.requests),
-        tps: (d.avg_decode_tps ?? 0).toFixed(1),
-        ms: Math.round(d.avg_ttft_ms || 0),
-      }));
+      const extra = `\n${esc(t("tip_extra", { n: fmtNum(d.requests), tps: (d.avg_decode_tps ?? 0).toFixed(1), ms: Math.round(d.avg_ttft_ms || 0) }))}`;
 
       let yCur = padT + plotH;
       if (hIn > 0) {
@@ -798,10 +792,7 @@
     $("txt-redis").textContent = live.redis_ok ? t("infra_connected") : t("infra_down");
 
     $("live-inflight-pill").textContent = t("pill_inflight", { cur: live.global_inflight, max: live.max_concurrent_requests });
-    $("live-ctx-pill").textContent = t("pill_active_ctx", {
-      cur: fmtCompact(live.total_active_ctx_tokens),
-      max: fmtCompact(live.max_active_ctx_tokens),
-    });
+    $("live-ctx-pill").textContent = t("pill_active_ctx", { cur: fmtCompact(live.total_active_ctx_tokens), max: fmtCompact(live.max_active_ctx_tokens) });
 
     $("kpi-reqs").textContent = fmtNum(s.total_requests);
     $("kpi-reqs-sub").textContent = t("kpi_reqs_sub", {
@@ -818,10 +809,7 @@
       ro: rates.output ?? 1,
     });
     $("kpi-cache").textContent = `${s.cache_hit_pct}%`;
-    $("kpi-cache-sub").textContent = t("kpi_cache_sub", {
-      cached: fmtCompact(s.cached_tokens),
-      prompt: fmtCompact(s.prompt_tokens),
-    });
+    $("kpi-cache-sub").textContent = t("kpi_cache_sub", { cached: fmtCompact(s.cached_tokens), prompt: fmtCompact(s.prompt_tokens) });
     $("kpi-out").textContent = fmtCompact(s.completion_tokens);
     $("kpi-out-sub").textContent = t("kpi_out_sub", { uncached: fmtCompact(s.uncached_input_tokens) });
     $("kpi-ttft").textContent = `${Math.round(s.avg_ttft_ms)} ms`;
@@ -1075,7 +1063,7 @@
     $("drawer-backdrop").classList.add("hidden");
     $("identity-drawer").classList.add("hidden");
     state.selectedAccount = null;
-    state.lastDrawer = null;
+    state.lastDrawerDetail = null;
     if (syncHistory && state.tab === "identities") {
       syncUrl("identities", null, "push");
     }
@@ -1083,9 +1071,8 @@
   $("btn-close-drawer").addEventListener("click", () => closeDrawer({ syncHistory: true }));
   $("drawer-backdrop").addEventListener("click", () => closeDrawer({ syncHistory: true }));
 
-  function renderIdentityDrawerData(d) {
+  function renderIdentityDrawer(accountId, d) {
     const a = d.account;
-    const accountId = a.account_id;
     const ov = a.override_json || {};
 
     $("drw-account-id").textContent = a.account_id;
@@ -1252,6 +1239,9 @@
       toast(t("toast_granted_ticket", { tid: res.ticket.ticket_id }));
       await openIdentityDrawer(accountId, { syncHistory: false });
     });
+
+    $("drawer-backdrop").classList.remove("hidden");
+    $("identity-drawer").classList.remove("hidden");
   }
 
   async function openIdentityDrawer(accountId, { syncHistory = true } = {}) {
@@ -1260,10 +1250,8 @@
       syncUrl("identities", accountId, "push");
     }
     const d = await api(`/admin/api/identities/${encodeURIComponent(accountId)}`);
-    state.lastDrawer = d;
-    renderIdentityDrawerData(d);
-    $("drawer-backdrop").classList.remove("hidden");
-    $("identity-drawer").classList.remove("hidden");
+    state.lastDrawerDetail = d;
+    renderIdentityDrawer(accountId, d);
   }
 
   $("drawer-body").addEventListener("click", async (e) => {
@@ -1294,26 +1282,6 @@
   $("btn-close-modal").addEventListener("click", () => toggleModal(false));
   $("btn-cancel-modal").addEventListener("click", () => toggleModal(false));
 
-  function renderManualKeyBanner(res) {
-    const banner = $("manual-key-banner");
-    banner.innerHTML = `
-      <div><strong>${esc(t("banner_issued_key"))}</strong> <code>${esc(res.api_key)}</code> <span class="muted">${esc(t("banner_issued_meta", { acct: res.account_id, quota: fmtNum(res.quota_credits) }))}</span></div>
-      <div style="display:flex;gap:6px;">
-        <button class="btn btn-xs" id="btn-copy-key">${esc(t("btn_copy"))}</button>
-        <button class="btn btn-xs" id="btn-dismiss-key">${esc(t("btn_dismiss"))}</button>
-      </div>
-    `;
-    banner.classList.remove("hidden");
-    $("btn-copy-key").addEventListener("click", () => {
-      navigator.clipboard?.writeText(res.api_key);
-      toast(t("toast_key_copied"));
-    });
-    $("btn-dismiss-key").addEventListener("click", () => {
-      banner.classList.add("hidden");
-      state.lastIssuedKey = null;
-    });
-  }
-
   $("manual-key-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const res = await api("/admin/api/identities/manual-key", {
@@ -1325,8 +1293,19 @@
       }),
     });
     toggleModal(false);
-    state.lastIssuedKey = res;
-    renderManualKeyBanner(res);
+    const banner = $("manual-key-banner");
+    banner.innerHTML = `
+      <div><strong>${esc(t("banner_issued_key"))}</strong> <code>${esc(res.api_key)}</code> <span class="muted">${esc(t("banner_issued_meta", { acct: res.account_id, quota: fmtNum(res.quota_credits) }))}</span></div>
+      <div style="display:flex;gap:6px;">
+        <button class="btn btn-xs" id="btn-copy-key">${esc(t("btn_copy"))}</button>
+        <button class="btn btn-xs" onclick="this.closest('.key-banner').classList.add('hidden')">${esc(t("btn_dismiss"))}</button>
+      </div>
+    `;
+    banner.classList.remove("hidden");
+    $("btn-copy-key").addEventListener("click", () => {
+      navigator.clipboard?.writeText(res.api_key);
+      toast(t("toast_key_copied"));
+    });
     await loadIdentities();
   });
 
@@ -1368,8 +1347,11 @@
   $("led-status").addEventListener("change", loadLedger);
   $("led-profile").addEventListener("change", loadLedger);
 
-  // Boot: apply detected/saved language, then restore tab/drawer from URL
+  // Boot: apply detected/saved language first, then restore tab/drawer from URL
   i18n.applyStatic(document);
+  $("live-inflight-pill").textContent = t("pill_inflight", { cur: 0, max: 10 });
+  $("live-ctx-pill").textContent = t("pill_active_ctx", { cur: 0, max: "280K" });
+
   loadMe();
   const initialRoute = parseRoute(window.location.pathname, window.location.search);
   const needsNormalize = /^\/admin\/?$/.test(window.location.pathname);

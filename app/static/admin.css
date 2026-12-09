@@ -85,6 +85,21 @@ html, body {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .lang-switch {
+  margin-top: 6px; padding-top: 8px; border-top: 1px solid var(--border);
+  display: flex; align-items: center; justify-content: center; gap: 6px;
+}
+.lang-switch button {
+  appearance: none; border: 1px solid transparent; background: transparent;
+  padding: 2px 8px; border-radius: 4px;
+  font-family: var(--mono); font-size: 11px; font-weight: 600;
+  color: var(--ink-3); cursor: pointer; letter-spacing: 0.04em;
+}
+.lang-switch button:hover { color: var(--ink); background: var(--surface-alt); }
+.lang-switch button.active {
+  background: var(--ink); color: #fff; border-color: var(--ink);
+}
+.lang-sep { color: var(--border-strong); font-size: 11px; user-select: none; }
+.lang-switch {
   margin-top: 4px; padding-top: 8px; border-top: 1px solid var(--border);
   display: flex; align-items: center; gap: 6px;
   font-family: var(--mono); font-size: 11px; color: var(--ink-3);
