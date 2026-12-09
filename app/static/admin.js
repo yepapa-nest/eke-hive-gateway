@@ -1,9 +1,23 @@
 (() => {
+  const i18n = window.EHG_I18N || {
+    getLang: () => "en",
+    setLang: (l) => l,
+    t: (k) => k,
+    applyStatic: () => {},
+  };
+  const t = (key, vars) => i18n.t(key, vars);
+
   const state = {
     tab: "overview",
     hours: 24,
     chartMode: "tokens",
     lastTimeseries: [],
+    lastOverview: null,
+    lastPolicy: null,
+    lastIdentities: null,
+    lastDrawer: null,
+    lastLedger: null,
+    lastIssuedKey: null,
     timer: null,
     selectedAccount: null,
   };
@@ -27,6 +41,14 @@
     const ss = String(d.getSeconds()).padStart(2, "0");
     return `${mm}-${dd} ${hh}:${mi}:${ss}`;
   };
+  const fmtWindowLabel = (hours) => {
+    if (hours === 1) return t("win_1h");
+    if (hours === 6) return t("win_6h");
+    if (hours === 24) return t("win_24h");
+    if (hours === 168) return t("win_7d");
+    if (hours === 720) return t("win_30d");
+    return hours >= 24 ? `${Math.round(hours / 24)}d` : `${hours}h`;
+  };
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
   function toast(msg, isErr = false) {
@@ -43,7 +65,7 @@
       ...opts,
     });
     if (res.status === 401 || res.status === 403) {
-      toast("Admin authorization required", true);
+      toast(t("err_admin_auth"), true);
       throw new Error("unauthorized");
     }
     const data = await res.json().catch(() => ({}));
@@ -63,12 +85,12 @@
   }
 
   // ---------- Navigation & History URL Routing ----------
-  const TAB_TITLES = {
-    overview: "Overview",
-    policy: "Policy & Limits",
-    identities: "Identities & Keys",
-    workers: "Workers & Nodes",
-    ledger: "Request Ledger",
+  const TAB_TITLE_KEYS = {
+    overview: "nav_overview",
+    policy: "nav_policy",
+    identities: "nav_identities",
+    workers: "nav_workers",
+    ledger: "nav_ledger",
   };
   const VALID_HOURS = [1, 6, 24, 168, 720];
 
@@ -94,7 +116,7 @@
       return { tab: "identities", accountId: decodeURIComponent(idMatch[1]), hours };
     }
     const tabMatch = clean.match(/^\/admin\/([^/]+)$/);
-    if (tabMatch && TAB_TITLES[tabMatch[1]]) {
+    if (tabMatch && TAB_TITLE_KEYS[tabMatch[1]]) {
       return { tab: tabMatch[1], accountId: null, hours };
     }
     return { tab: "overview", accountId: null, hours };
@@ -119,9 +141,9 @@
     document.querySelectorAll(".tab-panel").forEach((p) => {
       p.classList.toggle("active", p.id === `tab-${tab}`);
     });
-    const title = TAB_TITLES[tab] || tab;
+    const title = TAB_TITLE_KEYS[tab] ? t(TAB_TITLE_KEYS[tab]) : tab;
     $("page-title").textContent = title;
-    document.title = `${title} — Eke Hive Gateway`;
+    document.title = `${title} — ${t("app_title_suffix")}`;
   }
 
   function setWindowUI(hours) {
@@ -191,6 +213,28 @@
     });
   });
 
+  function rerenderForLanguage() {
+    setActiveTabUI(state.tab);
+    if (state.lastOverview) renderOverviewData(state.lastOverview);
+    if (state.lastPolicy) renderPolicyData(state.lastPolicy);
+    if (state.lastIdentities) renderIdentitiesData(state.lastIdentities);
+    if (state.lastIssuedKey) renderManualKeyBanner(state.lastIssuedKey);
+    if (state.selectedAccount && state.lastDrawer) renderIdentityDrawerData(state.lastDrawer);
+    if (state.lastLedger) renderLedgerData(state.lastLedger);
+  }
+
+  const langSwitcher = $("lang-switcher");
+  if (langSwitcher) {
+    langSwitcher.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-lang]");
+      if (!btn) return;
+      const targetLang = btn.dataset.lang;
+      if (targetLang === i18n.getLang()) return;
+      i18n.setLang(targetLang, { persist: true });
+      rerenderForLanguage();
+    });
+  }
+
   function setupAutoRefresh() {
     if (state.timer) clearInterval(state.timer);
     if ($("auto-refresh").checked) {
@@ -213,6 +257,7 @@
     try {
       const me = await api("/admin/api/me");
       $("admin-email").textContent = me.email || "—";
+      $("node-meta").removeAttribute("data-i18n");
       $("node-meta").textContent = `${me.node_id} · ${me.role}`;
     } catch (_) {}
   }
@@ -244,17 +289,17 @@
     const watches = [];
     const goods = [];
 
-    if (!live.db_ok) risks.push("PostgreSQL unreachable");
-    if (!live.redis_ok) risks.push("Redis unreachable");
+    if (!live.db_ok) risks.push(t("sig_pg_down"));
+    if (!live.redis_ok) risks.push(t("sig_redis_down"));
 
     const enabledWorkers = workers.filter((w) => w.enabled);
     const healthyWorkers = enabledWorkers.filter((w) => w.telemetry && w.telemetry.healthy === true);
     if (enabledWorkers.length === 0) {
-      risks.push("No enabled GPU workers");
+      risks.push(t("sig_no_workers"));
     } else if (healthyWorkers.length < enabledWorkers.length) {
-      risks.push(`Worker offline (${healthyWorkers.length}/${enabledWorkers.length} ready)`);
+      risks.push(t("sig_worker_offline", { ok: healthyWorkers.length, total: enabledWorkers.length }));
     } else {
-      goods.push(`Workers ${healthyWorkers.length}/${enabledWorkers.length} ready`);
+      goods.push(t("sig_workers_ready", { ok: healthyWorkers.length, total: enabledWorkers.length }));
     }
 
     enabledWorkers.forEach((w) => {
@@ -263,13 +308,13 @@
         const freeMib = Number(tel.vram_free_mib ?? Math.max(0, tel.vram_total_mib - (tel.vram_used_mib || 0)));
         const usedPct = Math.round(((tel.vram_used_mib || 0) / tel.vram_total_mib) * 100);
         if (freeMib < 2048 || usedPct >= 95) {
-          risks.push(`${w.worker_id} VRAM critical (${(freeMib / 1024).toFixed(1)} GiB free)`);
+          risks.push(t("sig_vram_critical", { id: w.worker_id, gib: (freeMib / 1024).toFixed(1) }));
         } else if (freeMib < 4096) {
-          watches.push(`${w.worker_id} VRAM tight (${(freeMib / 1024).toFixed(1)} GiB free)`);
+          watches.push(t("sig_vram_tight", { id: w.worker_id, gib: (freeMib / 1024).toFixed(1) }));
         }
       }
       if (tel.healthy && tel.experts_total > 0 && tel.experts_resident < tel.experts_total) {
-        watches.push(`${w.worker_id} partial residency (${fmtNum(tel.experts_resident)}/${fmtNum(tel.experts_total)})`);
+        watches.push(t("sig_partial_residency", { id: w.worker_id, res: fmtNum(tel.experts_resident), tot: fmtNum(tel.experts_total) }));
       }
     });
 
@@ -277,16 +322,16 @@
     const maxCtx = Math.max(1, Number(live.max_active_ctx_tokens || 280000));
     const liveConcPct = Math.round(((live.global_inflight || 0) / maxConc) * 100);
     const liveCtxPct = Math.round(((live.total_active_ctx_tokens || 0) / maxCtx) * 100);
-    if (liveConcPct >= 90) risks.push(`Live concurrency saturated (${live.global_inflight}/${maxConc})`);
-    else if (liveConcPct >= 75) watches.push(`Live concurrency high (${live.global_inflight}/${maxConc})`);
-    if (liveCtxPct >= 90) risks.push(`Active context saturated (${liveCtxPct}%)`);
-    else if (liveCtxPct >= 75) watches.push(`Active context high (${liveCtxPct}%)`);
+    if (liveConcPct >= 90) risks.push(t("sig_live_conc_sat", { cur: live.global_inflight, max: maxConc }));
+    else if (liveConcPct >= 75) watches.push(t("sig_live_conc_high", { cur: live.global_inflight, max: maxConc }));
+    if (liveCtxPct >= 90) risks.push(t("sig_ctx_sat", { pct: liveCtxPct }));
+    else if (liveCtxPct >= 75) watches.push(t("sig_ctx_high", { pct: liveCtxPct }));
 
     const peakConc = Number(s.peak_concurrency || 0);
     if (peakConc >= Math.ceil(maxConc * 0.8)) {
-      watches.push(`Peak load hit c=${peakConc}/${maxConc}`);
+      watches.push(t("sig_peak_hit", { peak: peakConc, max: maxConc }));
     } else if (peakConc > 0) {
-      goods.push(`Peak load c=${peakConc}/${maxConc}`);
+      goods.push(t("sig_peak_ok", { peak: peakConc, max: maxConc }));
     }
 
     const totalReqs = Number(s.total_requests || 0);
@@ -296,38 +341,41 @@
       const qReqs = Number(s.quota_rejected || 0);
       const errRate = errReqs / totalReqs;
       if ((totalReqs >= 5 && errRate >= 0.05) || (totalReqs >= 10 && Number(s.success_rate_pct || 0) < 90)) {
-        risks.push(`High failure rate (${s.success_rate_pct}% ok · ${errReqs} err)`);
+        risks.push(t("sig_high_fail", { pct: s.success_rate_pct, err: errReqs }));
       } else if (errReqs > 0 || rlReqs > 0 || qReqs > 0) {
         const parts = [];
-        if (errReqs > 0) parts.push(`${errReqs} err`);
-        if (rlReqs > 0) parts.push(`${rlReqs} 429`);
-        if (qReqs > 0) parts.push(`${qReqs} 402`);
-        watches.push(`Rejections/errors: ${parts.join(", ")}`);
+        if (errReqs > 0) parts.push(t("sig_part_err", { n: errReqs }));
+        if (rlReqs > 0) parts.push(t("sig_part_429", { n: rlReqs }));
+        if (qReqs > 0) parts.push(t("sig_part_402", { n: qReqs }));
+        watches.push(t("sig_rejections", { parts: parts.join(", ") }));
       } else {
-        goods.push(`Success ${s.success_rate_pct}% (${fmtNum(totalReqs)} reqs)`);
+        goods.push(t("sig_success_ok", { pct: s.success_rate_pct, n: fmtNum(totalReqs) }));
       }
 
       const p95Ttft = Number(s.p95_ttft_ms || 0);
       const avgPrefillTps = Number(s.avg_prefill_tps || 0);
       const prefillHealthy = avgPrefillTps >= 8000;
       if (p95Ttft >= 10000 || (p95Ttft >= 5000 && !prefillHealthy)) {
-        risks.push(`P95 TTFT degraded (${fmtDurationMs(p95Ttft)})`);
+        risks.push(t("sig_ttft_degraded", { dur: fmtDurationMs(p95Ttft) }));
       } else if (p95Ttft >= 5000 || (p95Ttft >= 2000 && !prefillHealthy)) {
-        watches.push(`P95 TTFT elevated (${fmtDurationMs(p95Ttft)})`);
+        watches.push(t("sig_ttft_elevated", { dur: fmtDurationMs(p95Ttft) }));
       } else if (p95Ttft > 0) {
-        const pfTag = p95Ttft >= 2000 && avgPrefillTps > 0 ? ` · prefill ${(avgPrefillTps / 1000).toFixed(1)}K/s` : "";
-        goods.push(`P95 TTFT ${fmtDurationMs(p95Ttft)}${pfTag}`);
+        if (p95Ttft >= 2000 && avgPrefillTps > 0) {
+          goods.push(t("sig_ttft_ok_pf", { dur: fmtDurationMs(p95Ttft), pf: (avgPrefillTps / 1000).toFixed(1) }));
+        } else {
+          goods.push(t("sig_ttft_ok", { dur: fmtDurationMs(p95Ttft) }));
+        }
       }
 
       if (Number(s.p95_latency_ms || 0) >= 30000) {
-        watches.push(`P95 latency ${fmtDurationMs(s.p95_latency_ms)}`);
+        watches.push(t("sig_p95_lat", { dur: fmtDurationMs(s.p95_latency_ms) }));
       }
 
       if (Number(s.prompt_tokens || 0) >= 100000) {
         if (Number(s.cache_hit_pct || 0) < 50) {
-          watches.push(`Low prompt cache hit (${s.cache_hit_pct}%)`);
+          watches.push(t("sig_low_cache", { pct: s.cache_hit_pct }));
         } else {
-          goods.push(`Cache hit ${s.cache_hit_pct}%`);
+          goods.push(t("sig_cache_ok", { pct: s.cache_hit_pct }));
         }
       }
 
@@ -338,33 +386,33 @@
         );
         if (degraded) {
           const pct = Math.round((degraded.avg_decode_tps / c1.avg_decode_tps) * 100);
-          watches.push(`Decode drop at ${degraded.bucket} (${pct}% of c=1)`);
+          watches.push(t("sig_decode_drop", { bucket: degraded.bucket, pct }));
         }
       }
     } else {
-      goods.push("No requests in selected window");
+      goods.push(t("sig_no_reqs"));
     }
 
     const level = risks.length > 0 ? "risk" : watches.length > 0 ? "warn" : "ok";
     const headline =
       level === "risk"
-        ? `Risk Detected — ${risks.length} Critical Signal${risks.length > 1 ? "s" : ""}`
+        ? t("radar_risk_headline", { n: risks.length, s: risks.length > 1 ? "s" : "" })
         : level === "warn"
-        ? `Operational Watch — ${watches.length} Attention Signal${watches.length > 1 ? "s" : ""}`
-        : "Operational Health Nominal";
+        ? t("radar_warn_headline", { n: watches.length, s: watches.length > 1 ? "s" : "" })
+        : t("radar_ok_headline");
 
     el.className = `health-radar state-${level}`;
     const chips = [
-      ...risks.map((m) => `<span class="sig-chip sig-risk"><span class="sig-tag">RISK</span>${esc(m)}</span>`),
-      ...watches.map((m) => `<span class="sig-chip sig-warn"><span class="sig-tag">WATCH</span>${esc(m)}</span>`),
-      ...goods.map((m) => `<span class="sig-chip sig-ok"><span class="sig-tag">OK</span>${esc(m)}</span>`),
+      ...risks.map((m) => `<span class="sig-chip sig-risk"><span class="sig-tag">${esc(t("radar_tag_risk"))}</span>${esc(m)}</span>`),
+      ...watches.map((m) => `<span class="sig-chip sig-warn"><span class="sig-tag">${esc(t("radar_tag_warn"))}</span>${esc(m)}</span>`),
+      ...goods.map((m) => `<span class="sig-chip sig-ok"><span class="sig-tag">${esc(t("radar_tag_ok"))}</span>${esc(m)}</span>`),
     ].join("");
 
     const metaBits = [
-      `Window: ${state.hours >= 24 ? `${Math.round(state.hours / 24)}d` : `${state.hours}h`}`,
-      `Live Load: ${live.global_inflight || 0}/${maxConc} (${liveConcPct}%)`,
-      `Ctx Budget: ${liveCtxPct}%`,
-      `Decode: ${(s.avg_decode_tps ?? 0).toFixed(1)} tok/s`,
+      t("radar_meta_window", { w: fmtWindowLabel(state.hours) }),
+      t("radar_meta_load", { cur: live.global_inflight || 0, max: maxConc, pct: liveConcPct }),
+      t("radar_meta_ctx", { pct: liveCtxPct }),
+      t("radar_meta_decode", { tps: (s.avg_decode_tps ?? 0).toFixed(1) }),
     ];
 
     el.innerHTML = `
@@ -383,21 +431,19 @@
     const wrap = $("timeseries-chart");
     const isPerf = state.chartMode === "perf";
     if ($("ts-title")) {
-      $("ts-title").textContent = isPerf ? "Decode Speed & TTFT Trend" : "Token & Credit Throughput";
+      $("ts-title").textContent = isPerf ? t("ts_title_perf") : t("ts_title_tokens");
     }
     if ($("ts-sub")) {
-      $("ts-sub").textContent = isPerf
-        ? "Avg Decode tok/s (left) vs Avg TTFT ms (right) · red markers = non-OK buckets"
-        : "Uncached Input vs Cached Prefix vs Output";
+      $("ts-sub").textContent = isPerf ? t("ts_sub_perf") : t("ts_sub_tokens");
     }
     if ($("ts-legend")) {
       $("ts-legend").innerHTML = isPerf
-        ? `<span><i class="swatch sw-out"></i>Decode tok/s</span><span><i class="swatch sw-ttft"></i>Avg TTFT</span><span><i class="swatch sw-err"></i>Errors</span>`
-        : `<span><i class="swatch sw-in"></i>Uncached In</span><span><i class="swatch sw-cached"></i>Cached</span><span><i class="swatch sw-out"></i>Output</span>`;
+        ? `<span><i class="swatch sw-out"></i>${esc(t("leg_decode"))}</span><span><i class="swatch sw-ttft"></i>${esc(t("leg_ttft"))}</span><span><i class="swatch sw-err"></i>${esc(t("leg_errors"))}</span>`
+        : `<span><i class="swatch sw-in"></i>${esc(t("leg_uncached"))}</span><span><i class="swatch sw-cached"></i>${esc(t("leg_cached"))}</span><span><i class="swatch sw-out"></i>${esc(t("leg_output"))}</span>`;
     }
 
     if (!series || series.length === 0) {
-      wrap.innerHTML = `<div class="chart-empty">No traffic recorded in this time window.</div>`;
+      wrap.innerHTML = `<div class="chart-empty">${esc(t("chart_empty"))}</div>`;
       return;
     }
 
@@ -443,11 +489,16 @@
 
       series.forEach((d, idx) => {
         const x = xFor(idx);
-        const tip = `${esc(d.ts)}\nRequests: ${fmtNum(d.requests)} (non-ok: ${fmtNum(d.non_ok_requests)})\nDecode: ${(d.avg_decode_tps ?? 0).toFixed(1)} tok/s\nAvg TTFT: ${Math.round(d.avg_ttft_ms || 0)} ms`;
+        const tip = [
+          esc(d.ts),
+          esc(t("tip_requests", { n: fmtNum(d.requests), nonok: fmtNum(d.non_ok_requests) })),
+          esc(t("tip_decode", { tps: (d.avg_decode_tps ?? 0).toFixed(1) })),
+          esc(t("tip_avg_ttft", { ms: Math.round(d.avg_ttft_ms || 0) })),
+        ].join("\n");
         shapes += `<circle cx="${x.toFixed(1)}" cy="${yTps(d.avg_decode_tps).toFixed(1)}" r="3.2" fill="#059669"><title>${tip}</title></circle>`;
         shapes += `<circle cx="${x.toFixed(1)}" cy="${yTtft(d.avg_ttft_ms).toFixed(1)}" r="3" fill="#d97706"><title>${tip}</title></circle>`;
         if ((d.non_ok_requests || 0) > 0) {
-          shapes += `<circle cx="${x.toFixed(1)}" cy="${(padT + plotH - 4).toFixed(1)}" r="3.5" fill="#dc2626"><title>${esc(d.ts)}\nNon-OK requests: ${fmtNum(d.non_ok_requests)}</title></circle>`;
+          shapes += `<circle cx="${x.toFixed(1)}" cy="${(padT + plotH - 4).toFixed(1)}" r="3.5" fill="#dc2626"><title>${esc(d.ts)}\n${esc(t("tip_non_ok", { n: fmtNum(d.non_ok_requests) }))}</title></circle>`;
         }
         if (idx % labelEvery === 0 || idx === series.length - 1) {
           shapes += `<text x="${x.toFixed(1)}" y="${H - 7}" text-anchor="middle" font-size="9.5" fill="#6b7280" font-family="monospace">${fmtBucketLabel(d.ts)}</text>`;
@@ -477,23 +528,27 @@
       const hIn = ((d.uncached_input || 0) / maxVal) * plotH;
       const hCa = ((d.cached_input || 0) / maxVal) * plotH;
       const hOut = ((d.output_tokens || 0) / maxVal) * plotH;
-      const extra = `\nReqs: ${fmtNum(d.requests)} · Decode: ${(d.avg_decode_tps ?? 0).toFixed(1)} tok/s · TTFT: ${Math.round(d.avg_ttft_ms || 0)} ms`;
+      const extra = "\n" + esc(t("tip_extra", {
+        n: fmtNum(d.requests),
+        tps: (d.avg_decode_tps ?? 0).toFixed(1),
+        ms: Math.round(d.avg_ttft_ms || 0),
+      }));
 
       let yCur = padT + plotH;
       if (hIn > 0) {
         yCur -= hIn;
-        bars += `<rect x="${x}" y="${yCur}" width="${barW}" height="${hIn}" fill="#111827"><title>${esc(d.ts)}\nUncached In: ${fmtNum(d.uncached_input)}${extra}</title></rect>`;
+        bars += `<rect x="${x}" y="${yCur}" width="${barW}" height="${hIn}" fill="#111827"><title>${esc(d.ts)}\n${esc(t("tip_uncached_in", { n: fmtNum(d.uncached_input) }))}${extra}</title></rect>`;
       }
       if (hOut > 0) {
         yCur -= hOut;
-        bars += `<rect x="${x}" y="${yCur}" width="${barW}" height="${hOut}" fill="#059669"><title>${esc(d.ts)}\nOutput: ${fmtNum(d.output_tokens)}${extra}</title></rect>`;
+        bars += `<rect x="${x}" y="${yCur}" width="${barW}" height="${hOut}" fill="#059669"><title>${esc(d.ts)}\n${esc(t("tip_output", { n: fmtNum(d.output_tokens) }))}${extra}</title></rect>`;
       }
       if (hCa > 0) {
         yCur -= hCa;
-        bars += `<rect x="${x}" y="${yCur}" width="${barW}" height="${hCa}" fill="#93c5fd"><title>${esc(d.ts)}\nCached: ${fmtNum(d.cached_input)}${extra}</title></rect>`;
+        bars += `<rect x="${x}" y="${yCur}" width="${barW}" height="${hCa}" fill="#93c5fd"><title>${esc(d.ts)}\n${esc(t("tip_cached", { n: fmtNum(d.cached_input) }))}${extra}</title></rect>`;
       }
       if ((d.non_ok_requests || 0) > 0) {
-        bars += `<rect x="${x}" y="${padT + plotH - 2}" width="${barW}" height="3" fill="#dc2626"><title>${esc(d.ts)}\nNon-OK requests: ${fmtNum(d.non_ok_requests)}</title></rect>`;
+        bars += `<rect x="${x}" y="${padT + plotH - 2}" width="${barW}" height="3" fill="#dc2626"><title>${esc(d.ts)}\n${esc(t("tip_non_ok", { n: fmtNum(d.non_ok_requests) }))}</title></rect>`;
       }
       if (idx % labelEvery === 0 || idx === series.length - 1) {
         bars += `<text x="${x + barW / 2}" y="${H - 7}" text-anchor="middle" font-size="9.5" fill="#6b7280" font-family="monospace">${fmtBucketLabel(d.ts)}</text>`;
@@ -516,14 +571,14 @@
     const c1Tps = c1 && c1.avg_decode_tps > 0 ? Number(c1.avg_decode_tps) : 0;
     const maxConc = Number(live.max_concurrent_requests || 10);
     $("conc-sub").textContent = c1Tps > 0
-      ? `Peak c=${s.peak_concurrency || 0} / ${maxConc} · c=1 baseline ${c1Tps.toFixed(1)} tok/s`
-      : `Peak c=${s.peak_concurrency || 0} / ${maxConc} across selected window`;
+      ? t("panel_conc_sub_base", { peak: s.peak_concurrency || 0, max: maxConc, tps: c1Tps.toFixed(1) })
+      : t("panel_conc_sub_nobase", { peak: s.peak_concurrency || 0, max: maxConc });
 
     $("conc-stats-body").innerHTML = byConc.map((r) => {
       const share = Math.min(100, Math.max(0, Number(r.share_pct || 0)));
       let deltaHtml = "";
       if (r.bucket === "c=1") {
-        deltaHtml = `<span class="delta-tag heat-neutral">base</span>`;
+        deltaHtml = `<span class="delta-tag heat-neutral">${esc(t("tag_base"))}</span>`;
       } else if (c1Tps > 0 && r.avg_decode_tps > 0) {
         const retPct = Math.round((r.avg_decode_tps / c1Tps) * 100);
         const cls = retPct < 55 ? "heat-risk" : retPct < 75 ? "heat-warn" : "heat-ok";
@@ -545,12 +600,12 @@
           <td class="num mono muted">${fmtCompact(Math.round(r.avg_active_ctx || 0))}</td>
         </tr>
       `;
-    }).join("") || `<tr><td colspan="6" class="muted" style="text-align:center;padding:18px;">No completed requests in selected window.</td></tr>`;
+    }).join("") || `<tr><td colspan="6" class="muted" style="text-align:center;padding:18px;">${esc(t("empty_completed"))}</td></tr>`;
 
     // 2. Performance by Context Length
     $("ctx-sub").textContent = byCtx.length
-      ? `Avg prompt ${fmtCompact(Math.round(s.avg_prompt_tokens || 0))} · P95 ${fmtCompact(Math.round(s.p95_prompt_tokens || 0))} tokens`
-      : "Prompt size impact on cache hit, TTFT, and decode speed";
+      ? t("panel_ctx_sub_vals", { avg: fmtCompact(Math.round(s.avg_prompt_tokens || 0)), p95: fmtCompact(Math.round(s.p95_prompt_tokens || 0)) })
+      : t("panel_ctx_sub_default");
 
     $("ctx-stats-body").innerHTML = byCtx.map((r) => {
       const share = Math.min(100, Math.max(0, Number(r.share_pct || 0)));
@@ -577,12 +632,12 @@
           <td class="num mono">${fmtDurationMs(r.avg_latency_ms)}</td>
         </tr>
       `;
-    }).join("") || `<tr><td colspan="6" class="muted" style="text-align:center;padding:18px;">No completed requests in selected window.</td></tr>`;
+    }).join("") || `<tr><td colspan="6" class="muted" style="text-align:center;padding:18px;">${esc(t("empty_completed"))}</td></tr>`;
 
     // 3. Thinking Mode Impact
     $("think-sub").textContent = byThink.length
-      ? `${byThink.length} active reasoning mode${byThink.length > 1 ? "s" : ""} · ${fmtCompact(s.credits_charged)} total credits`
-      : "Token footprint, latency, and credit share by reasoning effort";
+      ? t("panel_think_sub_vals", { n: byThink.length, s: byThink.length > 1 ? "s" : "", credits: fmtCompact(s.credits_charged) })
+      : t("panel_think_sub_default");
 
     const modeBadge = (m) => {
       if (m === "xhigh" || m === "high") return `<span class="badge badge-warn">${esc(m)}</span>`;
@@ -607,24 +662,21 @@
           </td>
         </tr>
       `;
-    }).join("") || `<tr><td colspan="6" class="muted" style="text-align:center;padding:18px;">No completed requests in selected window.</td></tr>`;
+    }).join("") || `<tr><td colspan="6" class="muted" style="text-align:center;padding:18px;">${esc(t("empty_completed"))}</td></tr>`;
 
     // 4. Errors & Rejections Radar
     const nonOkTotal = errs.reduce((acc, r) => acc + Number(r.count || 0), 0);
     const nonOkPct = s.total_requests > 0 ? ((nonOkTotal / s.total_requests) * 100).toFixed(2) : "0.00";
     $("error-sub").textContent = nonOkTotal > 0
-      ? `${fmtNum(nonOkTotal)} non-OK requests (${nonOkPct}% of window traffic)`
-      : "No failures, quota blocks, or rate-limit rejections detected";
+      ? t("panel_err_sub_some", { n: fmtNum(nonOkTotal), pct: nonOkPct })
+      : t("panel_err_sub_none");
 
     const errWrap = $("error-radar-wrap");
     if (errs.length === 0) {
       errWrap.innerHTML = `
         <div class="radar-empty-ok">
           <span class="radar-dot ok"></span>
-          <div>
-            <strong>Zero errors or rejections</strong> in the selected time window
-            (${fmtNum(s.ok_requests || 0)} successful requests).
-          </div>
+          <div>${t("err_empty_html", { ok: fmtNum(s.ok_requests || 0) })}</div>
         </div>
       `;
     } else {
@@ -633,11 +685,11 @@
           <table class="data-table compact">
             <thead>
               <tr>
-                <th>Status</th>
-                <th>Error Code</th>
-                <th class="num">Count</th>
-                <th>Last Seen</th>
-                <th>Sample Message</th>
+                <th>${esc(t("th_status"))}</th>
+                <th>${esc(t("th_error_code"))}</th>
+                <th class="num">${esc(t("th_count"))}</th>
+                <th>${esc(t("th_last_seen"))}</th>
+                <th>${esc(t("th_sample_msg"))}</th>
               </tr>
             </thead>
             <tbody>
@@ -667,15 +719,15 @@
     const vramPct = vramTotal > 0 ? Math.min(100, Math.round((vramUsed / vramTotal) * 100)) : 0;
     const expTxt = tel.experts_total ? `${fmtNum(tel.experts_resident)}/${fmtNum(tel.experts_total)}` : "—";
     const statusHtml = !w.enabled
-      ? `<span class="badge badge-neutral">disabled</span>`
+      ? `<span class="badge badge-neutral">${esc(t("worker_disabled"))}</span>`
       : healthy
-      ? `<span class="badge badge-ok">ready · ${tel.ping_ms ?? 0}ms</span>`
-      : `<span class="badge badge-err">${esc(tel.error || tel.state || "offline")}</span>`;
+      ? `<span class="badge badge-ok">${esc(t("worker_ready", { ms: tel.ping_ms ?? 0 }))}</span>`
+      : `<span class="badge badge-err">${esc(tel.error || tel.state || t("worker_offline"))}</span>`;
 
     const actionsHtml = editable
       ? `<div style="display:flex;gap:6px;margin-top:10px;justify-content:flex-end;">
-           <button class="btn btn-xs" data-worker-action="edit" data-worker-id="${esc(w.worker_id)}">Edit</button>
-           <button class="btn btn-xs btn-danger" data-worker-action="delete" data-worker-id="${esc(w.worker_id)}">Delete</button>
+           <button class="btn btn-xs" data-worker-action="edit" data-worker-id="${esc(w.worker_id)}">${esc(t("btn_edit"))}</button>
+           <button class="btn btn-xs btn-danger" data-worker-action="delete" data-worker-id="${esc(w.worker_id)}">${esc(t("btn_delete"))}</button>
          </div>`
       : "";
 
@@ -684,21 +736,21 @@
         <div class="worker-top">
           <div>
             <div class="worker-name">${esc(w.name)} <span class="mono muted" style="font-weight:400;">(${esc(w.worker_id)})</span></div>
-            <div class="mono muted" style="font-size:11px;">${esc(w.upstream_url)} · region=${esc(w.region)} · weight=${w.weight} · experts=${expTxt}</div>
+            <div class="mono muted" style="font-size:11px;">${esc(t("worker_meta", { url: w.upstream_url, region: w.region, weight: w.weight, exp: expTxt }))}</div>
           </div>
           ${statusHtml}
         </div>
         <div class="meter-grid">
           <div>
-            <div class="meter-label"><span>Concurrency</span><span class="mono">${w.active_requests} / ${w.max_concurrent}</span></div>
+            <div class="meter-label"><span>${esc(t("meter_conc"))}</span><span class="mono">${w.active_requests} / ${w.max_concurrent}</span></div>
             <div class="bar"><div class="bar-fill ${concPct > 85 ? "red" : concPct > 65 ? "amber" : ""}" style="width:${concPct}%"></div></div>
           </div>
           <div>
-            <div class="meter-label"><span>Active Context</span><span class="mono">${fmtCompact(w.active_ctx_tokens)} / ${fmtCompact(w.max_active_ctx)}</span></div>
+            <div class="meter-label"><span>${esc(t("meter_ctx"))}</span><span class="mono">${fmtCompact(w.active_ctx_tokens)} / ${fmtCompact(w.max_active_ctx)}</span></div>
             <div class="bar"><div class="bar-fill ${ctxPct > 85 ? "red" : ctxPct > 65 ? "amber" : ""}" style="width:${ctxPct}%"></div></div>
           </div>
           <div>
-            <div class="meter-label"><span>GPU VRAM</span><span class="mono">${vramTotal ? (vramUsed / 1024).toFixed(1) + " / " + (vramTotal / 1024).toFixed(0) + " GiB" : "—"}</span></div>
+            <div class="meter-label"><span>${esc(t("meter_vram"))}</span><span class="mono">${vramTotal ? (vramUsed / 1024).toFixed(1) + " / " + (vramTotal / 1024).toFixed(0) + " GiB" : "—"}</span></div>
             <div class="bar"><div class="bar-fill green" style="width:${vramPct}%"></div></div>
           </div>
         </div>
@@ -721,9 +773,9 @@
     $("wf-enabled").checked = !!w.enabled;
   }
   async function deleteWorker(wid) {
-    if (!confirm(`Delete worker '${wid}'?`)) return;
+    if (!confirm(t("confirm_delete_worker", { id: wid }))) return;
     await api(`/admin/api/workers/${encodeURIComponent(wid)}`, { method: "DELETE" });
-    toast(`Worker ${wid} removed`);
+    toast(t("toast_worker_removed", { id: wid }));
     await loadOverview();
   }
   $("workers-manage-list").addEventListener("click", (e) => {
@@ -734,42 +786,78 @@
     else if (btn.dataset.workerAction === "delete") deleteWorker(wid);
   });
 
-  async function loadOverview() {
-    const data = await api(`/admin/api/overview?hours=${state.hours}`);
+  function renderOverviewData(data) {
     const s = data.summary;
     const inv = data.inventory;
     const live = data.live;
     const rates = data.runtime_settings?.credit_rates || {};
 
     $("dot-pg").className = "dot " + (live.db_ok ? "ok" : "err");
-    $("txt-pg").textContent = live.db_ok ? "connected" : "down";
+    $("txt-pg").textContent = live.db_ok ? t("infra_connected") : t("infra_down");
     $("dot-redis").className = "dot " + (live.redis_ok ? "ok" : "err");
-    $("txt-redis").textContent = live.redis_ok ? "connected" : "down";
+    $("txt-redis").textContent = live.redis_ok ? t("infra_connected") : t("infra_down");
 
-    $("live-inflight-pill").textContent = `Inflight: ${live.global_inflight} / ${live.max_concurrent_requests}`;
-    $("live-ctx-pill").textContent = `Active Ctx: ${fmtCompact(live.total_active_ctx_tokens)} / ${fmtCompact(live.max_active_ctx_tokens)}`;
+    $("live-inflight-pill").textContent = t("pill_inflight", { cur: live.global_inflight, max: live.max_concurrent_requests });
+    $("live-ctx-pill").textContent = t("pill_active_ctx", {
+      cur: fmtCompact(live.total_active_ctx_tokens),
+      max: fmtCompact(live.max_active_ctx_tokens),
+    });
 
     $("kpi-reqs").textContent = fmtNum(s.total_requests);
-    $("kpi-reqs-sub").textContent = `ok ${fmtNum(s.ok_requests)} (${s.success_rate_pct ?? 0}%) · 402 ${fmtNum(s.quota_rejected)} · 429 ${fmtNum(s.rate_limited)} · err ${fmtNum(s.error_requests)}`;
+    $("kpi-reqs-sub").textContent = t("kpi_reqs_sub", {
+      ok: fmtNum(s.ok_requests),
+      pct: s.success_rate_pct ?? 0,
+      q: fmtNum(s.quota_rejected),
+      rl: fmtNum(s.rate_limited),
+      err: fmtNum(s.error_requests),
+    });
     $("kpi-credits").textContent = fmtCompact(s.credits_charged);
-    $("kpi-credits-sub").textContent = `rates in:${rates.uncached_input ?? 1} / cache:${rates.cached_input ?? 0} / out:${rates.output ?? 1}`;
+    $("kpi-credits-sub").textContent = t("kpi_credits_sub", {
+      ri: rates.uncached_input ?? 1,
+      rc: rates.cached_input ?? 0,
+      ro: rates.output ?? 1,
+    });
     $("kpi-cache").textContent = `${s.cache_hit_pct}%`;
-    $("kpi-cache-sub").textContent = `${fmtCompact(s.cached_tokens)} cached / ${fmtCompact(s.prompt_tokens)} prompt`;
+    $("kpi-cache-sub").textContent = t("kpi_cache_sub", {
+      cached: fmtCompact(s.cached_tokens),
+      prompt: fmtCompact(s.prompt_tokens),
+    });
     $("kpi-out").textContent = fmtCompact(s.completion_tokens);
-    $("kpi-out-sub").textContent = `${fmtCompact(s.uncached_input_tokens)} uncached input`;
+    $("kpi-out-sub").textContent = t("kpi_out_sub", { uncached: fmtCompact(s.uncached_input_tokens) });
     $("kpi-ttft").textContent = `${Math.round(s.avg_ttft_ms)} ms`;
-    $("kpi-ttft-sub").textContent = `p50 ${Math.round(s.p50_ttft_ms ?? 0)} · p95 ${Math.round(s.p95_ttft_ms)} ms · lat avg ${Math.round(s.avg_latency_ms)} / p95 ${Math.round(s.p95_latency_ms ?? 0)} ms`;
+    $("kpi-ttft-sub").textContent = t("kpi_ttft_sub", {
+      p50: Math.round(s.p50_ttft_ms ?? 0),
+      p95: Math.round(s.p95_ttft_ms),
+      la: Math.round(s.avg_latency_ms),
+      lp: Math.round(s.p95_latency_ms ?? 0),
+    });
     $("kpi-accts").textContent = fmtNum(inv.active_accounts);
-    $("kpi-accts-sub").textContent = `${fmtNum(inv.total_accounts)} total · ${fmtNum(inv.active_devices)} devices · ${fmtNum(inv.active_keys)} keys`;
+    $("kpi-accts-sub").textContent = t("kpi_accts_sub", {
+      tot: fmtNum(inv.total_accounts),
+      dev: fmtNum(inv.active_devices),
+      keys: fmtNum(inv.active_keys),
+    });
 
     $("kpi-decode-tps").textContent = `${(s.avg_decode_tps ?? 0).toFixed(1)} tok/s`;
-    $("kpi-decode-tps-sub").textContent = `p50 ${(s.p50_decode_tps ?? 0).toFixed(1)} · p95 ${(s.p95_decode_tps ?? 0).toFixed(1)} · E2E ${(s.avg_e2e_tps ?? 0).toFixed(1)} tok/s`;
+    $("kpi-decode-tps-sub").textContent = t("kpi_decode_tps_sub", {
+      p50: (s.p50_decode_tps ?? 0).toFixed(1),
+      p95: (s.p95_decode_tps ?? 0).toFixed(1),
+      e2e: (s.avg_e2e_tps ?? 0).toFixed(1),
+    });
     $("kpi-prefill-tps").textContent = `${fmtCompact(Math.round(s.avg_prefill_tps ?? 0))} tok/s`;
-    $("kpi-prefill-tps-sub").textContent = `uncached in / TTFT · p50 TTFT ${Math.round(s.p50_ttft_ms ?? 0)} ms`;
+    $("kpi-prefill-tps-sub").textContent = t("kpi_prefill_tps_sub", { p50: Math.round(s.p50_ttft_ms ?? 0) });
     $("kpi-avg-in").textContent = `${fmtNum(Math.round(s.avg_prompt_tokens ?? 0))} tok`;
-    $("kpi-avg-in-sub").textContent = `p50 ${fmtNum(Math.round(s.p50_prompt_tokens ?? 0))} · p95 ${fmtNum(Math.round(s.p95_prompt_tokens ?? 0))} · uncached ${fmtNum(Math.round(s.avg_uncached_input_tokens ?? 0))}`;
+    $("kpi-avg-in-sub").textContent = t("kpi_avg_in_sub", {
+      p50: fmtNum(Math.round(s.p50_prompt_tokens ?? 0)),
+      p95: fmtNum(Math.round(s.p95_prompt_tokens ?? 0)),
+      unc: fmtNum(Math.round(s.avg_uncached_input_tokens ?? 0)),
+    });
     $("kpi-avg-out").textContent = `${fmtNum(Math.round(s.avg_completion_tokens ?? 0))} tok`;
-    $("kpi-avg-out-sub").textContent = `p50 ${fmtNum(Math.round(s.p50_completion_tokens ?? 0))} · p95 ${fmtNum(Math.round(s.p95_completion_tokens ?? 0))} · max ${fmtNum(s.max_completion_tokens ?? 0)}`;
+    $("kpi-avg-out-sub").textContent = t("kpi_avg_out_sub", {
+      p50: fmtNum(Math.round(s.p50_completion_tokens ?? 0)),
+      p95: fmtNum(Math.round(s.p95_completion_tokens ?? 0)),
+      max: fmtNum(s.max_completion_tokens ?? 0),
+    });
 
     state.lastTimeseries = data.timeseries || [];
     renderHealthRadar(data);
@@ -777,15 +865,15 @@
     renderAnalyticsPanels(data);
 
     cachedWorkers = live.workers || [];
-    $("overview-workers").innerHTML = live.workers.map((w) => renderWorkerCard(w, false)).join("") || `<div class="muted">No workers registered.</div>`;
-    $("workers-manage-list").innerHTML = live.workers.map((w) => renderWorkerCard(w, true)).join("") || `<div class="muted">No workers registered.</div>`;
+    $("overview-workers").innerHTML = live.workers.map((w) => renderWorkerCard(w, false)).join("") || `<div class="muted">${esc(t("empty_workers"))}</div>`;
+    $("workers-manage-list").innerHTML = live.workers.map((w) => renderWorkerCard(w, true)).join("") || `<div class="muted">${esc(t("empty_workers"))}</div>`;
 
     $("active-nodes-list").innerHTML = (live.nodes || []).map((n) => `
       <div class="node-row">
         <div><span class="mono" style="font-weight:600;">${esc(n.node_id)}</span> <span class="badge badge-info">${esc(n.role)}</span></div>
         <div class="mono muted" style="font-size:11px;">${esc(n.public_url)}</div>
       </div>
-    `).join("") || `<div class="muted">No active nodes.</div>`;
+    `).join("") || `<div class="muted">${esc(t("empty_nodes"))}</div>`;
 
     $("profile-stats-body").innerHTML = (data.by_profile || []).map((r) => `
       <tr>
@@ -799,7 +887,13 @@
         <td class="num mono">${Math.round(r.avg_ttft_ms)} / ${Math.round(r.p95_ttft_ms ?? 0)} ms</td>
         <td class="num">${fmtNum(r.credits)}</td>
       </tr>
-    `).join("") || `<tr><td colspan="9" class="muted" style="text-align:center;padding:18px;">No requests in selected window.</td></tr>`;
+    `).join("") || `<tr><td colspan="9" class="muted" style="text-align:center;padding:18px;">${esc(t("empty_reqs"))}</td></tr>`;
+  }
+
+  async function loadOverview() {
+    const data = await api(`/admin/api/overview?hours=${state.hours}`);
+    state.lastOverview = data;
+    renderOverviewData(data);
   }
 
   // ---------- Policy & Profiles ----------
@@ -810,8 +904,7 @@
     btn.addEventListener("click", () => { $("pol-max-ctx").value = btn.dataset.ctxPreset; });
   });
 
-  async function loadPolicy() {
-    const data = await api("/admin/api/policy");
+  function renderPolicyData(data) {
     const rs = data.runtime_settings;
     const conc = rs.concurrency_limits || {};
     const rates = rs.credit_rates || {};
@@ -855,7 +948,7 @@
         <td><input type="number" class="pf-conc" value="${p.max_concurrent}" style="width:54px;" /></td>
         <td><input type="checkbox" class="pf-hanja" ${p.hanja_filter ? "checked" : ""} /></td>
         <td><input type="checkbox" class="pf-en" ${p.enabled ? "checked" : ""} /></td>
-        <td><button class="btn btn-xs btn-primary pf-save">Save</button></td>
+        <td><button class="btn btn-xs btn-primary pf-save">${esc(t("btn_save"))}</button></td>
       </tr>
     `).join("");
 
@@ -878,9 +971,15 @@
             enabled: tr.querySelector(".pf-en").checked,
           }),
         });
-        toast(`Profile '${pid}' updated`);
+        toast(t("toast_profile_updated", { pid }));
       });
     });
+  }
+
+  async function loadPolicy() {
+    const data = await api("/admin/api/policy");
+    state.lastPolicy = data;
+    renderPolicyData(data);
   }
 
   $("btn-save-global-policy").addEventListener("click", async () => {
@@ -908,7 +1007,7 @@
       },
     };
     await api("/admin/api/policy", { method: "PUT", body: JSON.stringify(payload) });
-    toast("Global policy saved and broadcast to all gateway nodes");
+    toast(t("toast_policy_saved"));
   });
 
   // ---------- Worker Form ----------
@@ -928,15 +1027,12 @@
         enabled: $("wf-enabled").checked,
       }),
     });
-    toast(`Worker '${wid}' saved`);
+    toast(t("toast_worker_saved", { id: wid }));
     await loadOverview();
   });
 
   // ---------- Identities & Drawer ----------
-  async function loadIdentities() {
-    const q = encodeURIComponent($("id-search").value.trim());
-    const st = encodeURIComponent($("id-status-filter").value);
-    const data = await api(`/admin/api/identities?q=${q}&status=${st}&limit=100`);
+  function renderIdentitiesData(data) {
     const tbody = $("identities-body");
     tbody.innerHTML = (data.items || []).map((a) => {
       const pct = a.quota_credits > 0 ? Math.min(100, Math.round((a.used_credits / a.quota_credits) * 100)) : 100;
@@ -945,7 +1041,7 @@
         <tr data-acct="${esc(a.account_id)}">
           <td class="mono" style="font-weight:600;">${esc(a.account_id)}</td>
           <td><span class="badge badge-neutral">${esc(a.auth_provider)}</span> ${a.provider_sub_hint ? `<span class="mono muted">${esc(a.provider_sub_hint)}…</span>` : ""}</td>
-          <td>${a.device_count} dev <span class="muted">${esc(a.platforms)}</span> · ${a.active_key_count} key</td>
+          <td>${esc(t("id_dev_key_meta", { devs: a.device_count, plat: a.platforms || "", keys: a.active_key_count }))}</td>
           <td style="min-width:170px;">
             <div class="meter-label"><span class="mono">${fmtCompact(a.used_credits)} / ${fmtCompact(a.quota_credits)}</span><span class="mono">${a.quota_credits === 0 ? "0" : pct + "%"}</span></div>
             <div class="bar"><div class="bar-fill ${barCls}" style="width:${pct}%"></div></div>
@@ -956,11 +1052,19 @@
           <td class="muted">${esc(a.note)}</td>
         </tr>
       `;
-    }).join("") || `<tr><td colspan="8" class="muted" style="text-align:center;padding:24px;">No identities found.</td></tr>`;
+    }).join("") || `<tr><td colspan="8" class="muted" style="text-align:center;padding:24px;">${esc(t("empty_identities"))}</td></tr>`;
 
     tbody.querySelectorAll("tr[data-acct]").forEach((tr) => {
       tr.addEventListener("click", () => openIdentityDrawer(tr.dataset.acct));
     });
+  }
+
+  async function loadIdentities() {
+    const q = encodeURIComponent($("id-search").value.trim());
+    const st = encodeURIComponent($("id-status-filter").value);
+    const data = await api(`/admin/api/identities?q=${q}&status=${st}&limit=100`);
+    state.lastIdentities = data;
+    renderIdentitiesData(data);
   }
 
   $("btn-id-search").addEventListener("click", loadIdentities);
@@ -971,6 +1075,7 @@
     $("drawer-backdrop").classList.add("hidden");
     $("identity-drawer").classList.add("hidden");
     state.selectedAccount = null;
+    state.lastDrawer = null;
     if (syncHistory && state.tab === "identities") {
       syncUrl("identities", null, "push");
     }
@@ -978,32 +1083,32 @@
   $("btn-close-drawer").addEventListener("click", () => closeDrawer({ syncHistory: true }));
   $("drawer-backdrop").addEventListener("click", () => closeDrawer({ syncHistory: true }));
 
-  async function openIdentityDrawer(accountId, { syncHistory = true } = {}) {
-    state.selectedAccount = accountId;
-    if (syncHistory) {
-      syncUrl("identities", accountId, "push");
-    }
-    const d = await api(`/admin/api/identities/${encodeURIComponent(accountId)}`);
+  function renderIdentityDrawerData(d) {
     const a = d.account;
+    const accountId = a.account_id;
     const ov = a.override_json || {};
 
     $("drw-account-id").textContent = a.account_id;
-    $("drw-account-meta").textContent = `provider=${a.auth_provider} · sub=${a.provider_sub_hint || "none"} · created=${fmtTime(a.created_at)}`;
+    $("drw-account-meta").textContent = t("drw_meta", {
+      provider: a.auth_provider,
+      sub: a.provider_sub_hint || "none",
+      created: fmtTime(a.created_at),
+    });
 
     $("drawer-body").innerHTML = `
       <div class="drawer-section">
-        <h3>Quota &amp; Account Controls</h3>
+        <h3>${esc(t("drw_sec_quota"))}</h3>
         <div class="form-grid">
           <div class="field">
-            <label>Quota Credits</label>
+            <label>${esc(t("drw_lbl_quota"))}</label>
             <input type="number" id="drw-quota" value="${a.quota_credits}" min="0" step="1000000" />
           </div>
           <div class="field">
-            <label>Used Credits (Reserved: ${fmtNum(a.reserved_credits)})</label>
+            <label>${esc(t("drw_lbl_used", { res: fmtNum(a.reserved_credits) }))}</label>
             <input type="number" id="drw-used" value="${a.used_credits}" min="0" />
           </div>
           <div class="field">
-            <label>Account Status</label>
+            <label>${esc(t("drw_lbl_status"))}</label>
             <select id="drw-status">
               <option value="active" ${a.status === "active" ? "selected" : ""}>active</option>
               <option value="suspended" ${a.status === "suspended" ? "selected" : ""}>suspended</option>
@@ -1011,39 +1116,39 @@
             </select>
           </div>
           <div class="field">
-            <label>Anonymous Tag / Note (non-PII)</label>
+            <label>${esc(t("drw_lbl_note"))}</label>
             <input type="text" id="drw-note" value="${esc(a.note)}" maxlength="120" />
           </div>
           <div class="field">
-            <label>Override Max Context (blank = global)</label>
+            <label>${esc(t("drw_lbl_ov_ctx"))}</label>
             <input type="number" id="drw-ov-ctx" value="${ov.max_context_length || ""}" placeholder="262144" />
           </div>
           <div class="field">
-            <label>Override Max Thinking Level</label>
+            <label>${esc(t("drw_lbl_ov_lv"))}</label>
             <select id="drw-ov-lv">
-              <option value="">(Use Policy)</option>
+              <option value="">${esc(t("drw_opt_use_policy"))}</option>
               ${["none", "low", "high", "xhigh"].map((v) => `<option value="${v}" ${(ov.max_thinking_level === "off" ? "none" : ov.max_thinking_level === "medium" ? "high" : ov.max_thinking_level) === v ? "selected" : ""}>${v}</option>`).join("")}
             </select>
           </div>
           <div class="field">
-            <label>Override Max Output Tokens</label>
+            <label>${esc(t("drw_lbl_ov_mt"))}</label>
             <input type="number" id="drw-ov-mt" value="${ov.max_tokens || ""}" placeholder="32768" />
           </div>
           <div class="field">
-            <label>Override RPM Limit (0 = off)</label>
+            <label>${esc(t("drw_lbl_ov_rpm"))}</label>
             <input type="number" id="drw-ov-rpm" value="${ov.rpm_limit || ""}" placeholder="0" />
           </div>
         </div>
         <div class="toolbar" style="margin-top:12px;">
-          <button class="btn btn-primary" id="drw-save">Save Changes</button>
-          <button class="btn btn-xs" id="drw-reset-used">Reset Used → 0</button>
-          <button class="btn btn-xs" id="drw-add-30m">+30M Credits</button>
-          <button class="btn btn-xs" id="drw-grant-ticket">Grant Reset Ticket</button>
+          <button class="btn btn-primary" id="drw-save">${esc(t("drw_btn_save"))}</button>
+          <button class="btn btn-xs" id="drw-reset-used">${esc(t("drw_btn_reset_used"))}</button>
+          <button class="btn btn-xs" id="drw-add-30m">${esc(t("drw_btn_add_30m"))}</button>
+          <button class="btn btn-xs" id="drw-grant-ticket">${esc(t("drw_btn_grant_ticket"))}</button>
         </div>
       </div>
 
       <div class="drawer-section">
-        <h3>Devices (${d.devices.length})</h3>
+        <h3>${esc(t("drw_sec_devices", { n: d.devices.length }))}</h3>
         ${d.devices.map((dev) => `
           <div class="node-row" style="margin-bottom:6px;">
             <div>
@@ -1052,15 +1157,15 @@
               ${statusBadge(dev.status)}
             </div>
             <div style="display:flex;gap:4px;">
-              ${dev.status !== "active" ? `<button class="btn btn-xs" data-dev-hash="${esc(dev.device_id_hash)}" data-dev-status="active">Activate</button>` : ""}
-              ${dev.status !== "banned" ? `<button class="btn btn-xs btn-danger" data-dev-hash="${esc(dev.device_id_hash)}" data-dev-status="banned">Ban</button>` : ""}
+              ${dev.status !== "active" ? `<button class="btn btn-xs" data-dev-hash="${esc(dev.device_id_hash)}" data-dev-status="active">${esc(t("drw_btn_activate"))}</button>` : ""}
+              ${dev.status !== "banned" ? `<button class="btn btn-xs btn-danger" data-dev-hash="${esc(dev.device_id_hash)}" data-dev-status="banned">${esc(t("drw_btn_ban"))}</button>` : ""}
             </div>
           </div>
-        `).join("") || `<div class="muted">No bound devices.</div>`}
+        `).join("") || `<div class="muted">${esc(t("drw_empty_devices"))}</div>`}
       </div>
 
       <div class="drawer-section">
-        <h3>API Keys (${d.keys.length})</h3>
+        <h3>${esc(t("drw_sec_keys", { n: d.keys.length }))}</h3>
         ${d.keys.map((k) => `
           <div class="node-row" style="margin-bottom:6px;">
             <div>
@@ -1069,19 +1174,19 @@
               ${statusBadge(k.status)}
             </div>
             <div style="display:flex;gap:4px;">
-              ${k.status === "disabled" ? `<button class="btn btn-xs" data-key-id="${esc(k.key_id)}" data-key-status="active">Enable</button>` : ""}
-              ${k.status === "active" ? `<button class="btn btn-xs" data-key-id="${esc(k.key_id)}" data-key-status="disabled">Disable</button>` : ""}
-              ${k.status !== "revoked" ? `<button class="btn btn-xs btn-danger" data-key-id="${esc(k.key_id)}" data-key-status="revoked">Revoke</button>` : ""}
+              ${k.status === "disabled" ? `<button class="btn btn-xs" data-key-id="${esc(k.key_id)}" data-key-status="active">${esc(t("drw_btn_enable"))}</button>` : ""}
+              ${k.status === "active" ? `<button class="btn btn-xs" data-key-id="${esc(k.key_id)}" data-key-status="disabled">${esc(t("drw_btn_disable"))}</button>` : ""}
+              ${k.status !== "revoked" ? `<button class="btn btn-xs btn-danger" data-key-id="${esc(k.key_id)}" data-key-status="revoked">${esc(t("drw_btn_revoke"))}</button>` : ""}
             </div>
           </div>
-        `).join("") || `<div class="muted">No keys.</div>`}
+        `).join("") || `<div class="muted">${esc(t("drw_empty_keys"))}</div>`}
       </div>
 
       <div class="drawer-section">
-        <h3>Recent Usage (${d.recent_usage.length})</h3>
+        <h3>${esc(t("drw_sec_usage", { n: d.recent_usage.length }))}</h3>
         <div class="table-wrap">
           <table class="data-table">
-            <thead><tr><th>Time</th><th>Profile</th><th class="num">In/Cache/Out</th><th class="num">Credits</th><th>Status</th></tr></thead>
+            <thead><tr><th>${esc(t("th_time"))}</th><th>${esc(t("th_profile"))}</th><th class="num">${esc(t("th_in_cache_out"))}</th><th class="num">${esc(t("th_credits"))}</th><th>${esc(t("th_status"))}</th></tr></thead>
             <tbody>
               ${d.recent_usage.slice(0, 15).map((u) => `
                 <tr>
@@ -1091,7 +1196,7 @@
                   <td class="num mono">${fmtCompact(u.credits_charged)}</td>
                   <td>${statusBadge(u.status)}</td>
                 </tr>
-              `).join("") || `<tr><td colspan="5" class="muted" style="text-align:center;">No usage yet.</td></tr>`}
+              `).join("") || `<tr><td colspan="5" class="muted" style="text-align:center;">${esc(t("drw_empty_usage"))}</td></tr>`}
             </tbody>
           </table>
         </div>
@@ -1114,7 +1219,7 @@
           override_json: ovOut,
         }),
       });
-      toast("Identity updated");
+      toast(t("toast_identity_updated"));
       await openIdentityDrawer(accountId, { syncHistory: false });
       await loadIdentities();
     });
@@ -1124,7 +1229,7 @@
         method: "PATCH",
         body: JSON.stringify({ reset_used: true }),
       });
-      toast("Used credits reset to 0");
+      toast(t("toast_used_reset"));
       await openIdentityDrawer(accountId, { syncHistory: false });
       await loadIdentities();
     });
@@ -1134,7 +1239,7 @@
         method: "PATCH",
         body: JSON.stringify({ add_credits: 30000000 }),
       });
-      toast("Added +30,000,000 credits");
+      toast(t("toast_added_30m"));
       await openIdentityDrawer(accountId, { syncHistory: false });
       await loadIdentities();
     });
@@ -1144,10 +1249,19 @@
         method: "POST",
         body: JSON.stringify({ credit_amount: 0 }),
       });
-      toast(`Granted reset ticket ${res.ticket.ticket_id}`);
+      toast(t("toast_granted_ticket", { tid: res.ticket.ticket_id }));
       await openIdentityDrawer(accountId, { syncHistory: false });
     });
+  }
 
+  async function openIdentityDrawer(accountId, { syncHistory = true } = {}) {
+    state.selectedAccount = accountId;
+    if (syncHistory) {
+      syncUrl("identities", accountId, "push");
+    }
+    const d = await api(`/admin/api/identities/${encodeURIComponent(accountId)}`);
+    state.lastDrawer = d;
+    renderIdentityDrawerData(d);
     $("drawer-backdrop").classList.remove("hidden");
     $("identity-drawer").classList.remove("hidden");
   }
@@ -1158,7 +1272,7 @@
       const hash = devBtn.dataset.devHash;
       const st = devBtn.dataset.devStatus;
       await api(`/admin/api/devices/${encodeURIComponent(hash)}`, { method: "PATCH", body: JSON.stringify({ status: st }) });
-      toast(`Device set to ${st}`);
+      toast(t("toast_device_status", { st }));
       if (state.selectedAccount) await openIdentityDrawer(state.selectedAccount, { syncHistory: false });
       await loadIdentities();
       return;
@@ -1168,7 +1282,7 @@
       const kid = keyBtn.dataset.keyId;
       const st = keyBtn.dataset.keyStatus;
       await api(`/admin/api/keys/${encodeURIComponent(kid)}`, { method: "PATCH", body: JSON.stringify({ status: st }) });
-      toast(`Key set to ${st}`);
+      toast(t("toast_key_status", { st }));
       if (state.selectedAccount) await openIdentityDrawer(state.selectedAccount, { syncHistory: false });
       await loadIdentities();
     }
@@ -1179,6 +1293,26 @@
   $("btn-open-manual-key").addEventListener("click", () => toggleModal(true));
   $("btn-close-modal").addEventListener("click", () => toggleModal(false));
   $("btn-cancel-modal").addEventListener("click", () => toggleModal(false));
+
+  function renderManualKeyBanner(res) {
+    const banner = $("manual-key-banner");
+    banner.innerHTML = `
+      <div><strong>${esc(t("banner_issued_key"))}</strong> <code>${esc(res.api_key)}</code> <span class="muted">${esc(t("banner_issued_meta", { acct: res.account_id, quota: fmtNum(res.quota_credits) }))}</span></div>
+      <div style="display:flex;gap:6px;">
+        <button class="btn btn-xs" id="btn-copy-key">${esc(t("btn_copy"))}</button>
+        <button class="btn btn-xs" id="btn-dismiss-key">${esc(t("btn_dismiss"))}</button>
+      </div>
+    `;
+    banner.classList.remove("hidden");
+    $("btn-copy-key").addEventListener("click", () => {
+      navigator.clipboard?.writeText(res.api_key);
+      toast(t("toast_key_copied"));
+    });
+    $("btn-dismiss-key").addEventListener("click", () => {
+      banner.classList.add("hidden");
+      state.lastIssuedKey = null;
+    });
+  }
 
   $("manual-key-form").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -1191,28 +1325,13 @@
       }),
     });
     toggleModal(false);
-    const banner = $("manual-key-banner");
-    banner.innerHTML = `
-      <div><strong>Issued Key (shown once):</strong> <code>${esc(res.api_key)}</code> <span class="muted">account=${esc(res.account_id)} · quota=${fmtNum(res.quota_credits)}</span></div>
-      <div style="display:flex;gap:6px;">
-        <button class="btn btn-xs" id="btn-copy-key">Copy</button>
-        <button class="btn btn-xs" onclick="this.closest('.key-banner').classList.add('hidden')">Dismiss</button>
-      </div>
-    `;
-    banner.classList.remove("hidden");
-    $("btn-copy-key").addEventListener("click", () => {
-      navigator.clipboard?.writeText(res.api_key);
-      toast("API key copied");
-    });
+    state.lastIssuedKey = res;
+    renderManualKeyBanner(res);
     await loadIdentities();
   });
 
   // ---------- Ledger ----------
-  async function loadLedger() {
-    const st = encodeURIComponent($("led-status").value);
-    const pf = encodeURIComponent($("led-profile").value);
-    const ac = encodeURIComponent($("led-account").value.trim());
-    const data = await api(`/admin/api/ledger?status=${st}&profile_id=${pf}&account_id=${ac}&limit=100`);
+  function renderLedgerData(data) {
     $("ledger-body").innerHTML = (data.items || []).map((r) => {
       const thinkTxt = r.thinking_requested && r.thinking_requested !== r.thinking_applied
         ? `<span class="badge badge-warn">${esc(r.thinking_requested)}→${esc(r.thinking_applied)}</span>`
@@ -1233,14 +1352,24 @@
           <td>${statusBadge(r.status)} <span class="mono muted" style="font-size:10.5px;">${r.http_status}</span>${errDetail}</td>
         </tr>
       `;
-    }).join("") || `<tr><td colspan="9" class="muted" style="text-align:center;padding:24px;">No ledger entries found.</td></tr>`;
+    }).join("") || `<tr><td colspan="9" class="muted" style="text-align:center;padding:24px;">${esc(t("empty_ledger"))}</td></tr>`;
+  }
+
+  async function loadLedger() {
+    const st = encodeURIComponent($("led-status").value);
+    const pf = encodeURIComponent($("led-profile").value);
+    const ac = encodeURIComponent($("led-account").value.trim());
+    const data = await api(`/admin/api/ledger?status=${st}&profile_id=${pf}&account_id=${ac}&limit=100`);
+    state.lastLedger = data;
+    renderLedgerData(data);
   }
 
   $("btn-led-search").addEventListener("click", loadLedger);
   $("led-status").addEventListener("change", loadLedger);
   $("led-profile").addEventListener("change", loadLedger);
 
-  // Boot: restore tab/drawer from URL (normalize bare /admin -> /admin/overview)
+  // Boot: apply detected/saved language, then restore tab/drawer from URL
+  i18n.applyStatic(document);
   loadMe();
   const initialRoute = parseRoute(window.location.pathname, window.location.search);
   const needsNormalize = /^\/admin\/?$/.test(window.location.pathname);

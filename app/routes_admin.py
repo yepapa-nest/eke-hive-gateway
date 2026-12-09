@@ -31,7 +31,11 @@ async def admin_index(request: Request, _admin: str = Depends(admin_guard)):
 
 @router.get("/admin/static/{asset_name}")
 async def admin_static(asset_name: str, _admin: str = Depends(admin_guard)):
-    allowed = {"admin.css": "text/css; charset=utf-8", "admin.js": "application/javascript; charset=utf-8"}
+    allowed = {
+        "admin.css": "text/css; charset=utf-8",
+        "admin.js": "application/javascript; charset=utf-8",
+        "admin_i18n.js": "application/javascript; charset=utf-8",
+    }
     if asset_name not in allowed:
         raise HTTPException(status_code=404, detail="asset not found")
     return FileResponse(STATIC_DIR / asset_name, media_type=allowed[asset_name])
