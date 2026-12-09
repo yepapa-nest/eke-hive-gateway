@@ -15,6 +15,7 @@ from app.security import generate_api_key, generate_id, hash_api_key, hash_ident
 VALID_THINKING_LEVELS = {"none", "low", "high", "xhigh"}
 VALID_ACCOUNT_STATUSES = {"active", "suspended", "banned"}
 VALID_KEY_DEFAULT_STATUSES = {"active", "disabled"}
+VALID_ATTESTATION_MODES = {"strict", "warn", "off"}
 
 
 def _decode_jsonb(val: Any, default: Any) -> Any:
@@ -145,6 +146,11 @@ class Database:
                 sv = str(v)
                 if sv not in VALID_KEY_DEFAULT_STATUSES:
                     raise ValueError("default_key_status must be active | disabled")
+                validated[k] = sv
+            elif k == "attestation_mode":
+                sv = str(v).strip().lower()
+                if sv not in VALID_ATTESTATION_MODES:
+                    raise ValueError("attestation_mode must be strict | warn | off")
                 validated[k] = sv
             elif k in ("max_keys_per_device", "max_devices_per_account"):
                 iv = int(v)
@@ -382,6 +388,33 @@ class Database:
 
     # ---------- Key Issuance & Identity Lookup (Zero PII) ----------
 
+    async def has_existing_active_account(self, raw_device_id: str, google_sub: str | None = None) -> bool:
+        """Return True if raw_device_id or google_sub resolves to an existing non-deleted account."""
+        assert self.pool is not None
+        pepper = self.settings.identity_pepper
+        dev_hash = hash_identity(pepper, "device", raw_device_id)
+        sub_hash = hash_identity(pepper, "google", google_sub) if google_sub else None
+        async with self.pool.acquire() as conn:
+            if sub_hash:
+                exists = await conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM accounts WHERE auth_provider = 'google' AND provider_sub_hash = $1 AND status <> 'deleted')",
+                    sub_hash,
+                )
+                if exists:
+                    return True
+            exists = await conn.fetchval(
+                """
+                SELECT EXISTS(
+                    SELECT 1
+                    FROM devices d
+                    JOIN accounts a ON a.account_id = d.account_id
+                    WHERE d.device_id_hash = $1 AND a.status <> 'deleted'
+                )
+                """,
+                dev_hash,
+            )
+            return bool(exists)
+
     async def issue_key_for_client(
         self,
         *,
@@ -392,12 +425,17 @@ class Database:
         google_sub: str | None,
         label: str,
         runtime_settings: dict[str, Any],
+        integrity_level: str = "unverified",
+        force_zero_grant: bool = False,
     ) -> dict[str, Any]:
         assert self.pool is not None
         pepper = self.settings.identity_pepper
         dev_hash = hash_identity(pepper, "device", raw_device_id)
         dev_hint = dev_hash[:12]
         sub_hash = hash_identity(pepper, "google", google_sub) if google_sub else None
+        grant_keys = [f"device:{dev_hash}"]
+        if sub_hash:
+            grant_keys.append(f"google:{sub_hash}")
 
         default_quota = max(0, int(runtime_settings.get("default_quota_credits", 30_000_000)))
         default_key_status = str(runtime_settings.get("default_key_status", "active"))
@@ -408,6 +446,7 @@ class Database:
 
         raw_key, key_hash, key_prefix = generate_api_key()
         key_id = generate_id("key", 10)
+        clean_integrity = (integrity_level or "unverified").strip()[:32] or "unverified"
 
         async with self.pool.acquire() as conn:
             async with conn.transaction():
@@ -441,10 +480,21 @@ class Database:
                         acct_row = await conn.fetchrow("SELECT * FROM accounts WHERE account_id = $1", acct_row["account_id"])
 
                 is_new_account = False
+                grant_awarded = 0
                 if acct_row is None:
                     is_new_account = True
                     account_id = generate_id("acc", 12)
-                    grant = 0 if (dev_row is not None and dev_row["free_grant_claimed"]) else default_quota
+                    already_claimed = bool(
+                        await conn.fetchval(
+                            "SELECT EXISTS(SELECT 1 FROM claimed_grants WHERE grant_key_hash = ANY($1::text[]))",
+                            grant_keys,
+                        )
+                    )
+                    if force_zero_grant or already_claimed or (dev_row is not None and dev_row["free_grant_claimed"]):
+                        grant = 0
+                    else:
+                        grant = default_quota
+                    grant_awarded = grant
                     await conn.execute(
                         """
                         INSERT INTO accounts (account_id, auth_provider, provider_sub_hash, quota_credits, status)
@@ -455,11 +505,24 @@ class Database:
                         sub_hash,
                         grant,
                     )
+                    if grant > 0:
+                        for gk in grant_keys:
+                            await conn.execute(
+                                "INSERT INTO claimed_grants (grant_key_hash) VALUES ($1) ON CONFLICT DO NOTHING",
+                                gk,
+                            )
                     acct_row = await conn.fetchrow("SELECT * FROM accounts WHERE account_id = $1", account_id)
                 else:
                     account_id = acct_row["account_id"]
                     if acct_row["status"] == "banned":
                         raise PermissionError("account_banned")
+                    # Ensure permanent grant record exists when an active funded account links a new sub/device
+                    if acct_row["quota_credits"] > 0:
+                        for gk in grant_keys:
+                            await conn.execute(
+                                "INSERT INTO claimed_grants (grant_key_hash) VALUES ($1) ON CONFLICT DO NOTHING",
+                                gk,
+                            )
 
                 # Upsert device & link to account
                 if dev_row is None:
@@ -473,8 +536,8 @@ class Database:
                         """
                         INSERT INTO devices (
                             device_id_hash, device_hint, account_id, platform, app_version,
-                            pubkey_fingerprint, free_grant_claimed, status
-                        ) VALUES ($1,$2,$3,$4,$5,$6,$7,'active')
+                            pubkey_fingerprint, integrity_level, free_grant_claimed, status
+                        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'active')
                         """,
                         dev_hash,
                         dev_hint,
@@ -482,7 +545,8 @@ class Database:
                         platform[:32],
                         app_version[:32],
                         pubkey_fingerprint[:64],
-                        bool(is_new_account and default_quota > 0),
+                        clean_integrity,
+                        bool(grant_awarded > 0),
                     )
                 else:
                     # Re-bind device to the resolved account (e.g. user logged into existing Google account on this device)
@@ -493,13 +557,17 @@ class Database:
                             platform = CASE WHEN $2 <> '' THEN $2 ELSE platform END,
                             app_version = CASE WHEN $3 <> '' THEN $3 ELSE app_version END,
                             pubkey_fingerprint = CASE WHEN $4 <> '' THEN $4 ELSE pubkey_fingerprint END,
+                            integrity_level = CASE WHEN $5 <> 'unverified' THEN $5 ELSE integrity_level END,
+                            free_grant_claimed = free_grant_claimed OR $6,
                             last_seen_at = NOW()
-                        WHERE device_id_hash = $5
+                        WHERE device_id_hash = $7
                         """,
                         account_id,
                         platform[:32],
                         app_version[:32],
                         pubkey_fingerprint[:64],
+                        clean_integrity,
+                        bool(grant_awarded > 0),
                         dev_hash,
                     )
 
@@ -946,6 +1014,28 @@ class Database:
         assert self.pool is not None
         async with self.pool.acquire() as conn:
             async with conn.transaction():
+                # Preserve permanent claimed_grants hashes before clearing provider_sub_hash so re-signup cannot re-claim free quota
+                acct = await conn.fetchrow(
+                    "SELECT auth_provider, provider_sub_hash, quota_credits FROM accounts WHERE account_id = $1 FOR UPDATE",
+                    account_id,
+                )
+                if acct is not None:
+                    dev_rows = await conn.fetch(
+                        "SELECT device_id_hash, free_grant_claimed FROM devices WHERE account_id = $1",
+                        account_id,
+                    )
+                    had_grant = bool(acct["quota_credits"] > 0 or any(d["free_grant_claimed"] for d in dev_rows))
+                    if had_grant:
+                        if acct["provider_sub_hash"]:
+                            await conn.execute(
+                                "INSERT INTO claimed_grants (grant_key_hash) VALUES ($1) ON CONFLICT DO NOTHING",
+                                f"{acct['auth_provider']}:{acct['provider_sub_hash']}",
+                            )
+                        for d in dev_rows:
+                            await conn.execute(
+                                "INSERT INTO claimed_grants (grant_key_hash) VALUES ($1) ON CONFLICT DO NOTHING",
+                                f"device:{d['device_id_hash']}",
+                            )
                 await conn.execute(
                     "UPDATE api_keys SET status = 'revoked', revoked_at = NOW() WHERE account_id = $1",
                     account_id,

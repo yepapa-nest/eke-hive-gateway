@@ -821,6 +821,7 @@
     $("pol-default-profile").value = rs.default_profile_id || "qwen4-assistant";
     $("pol-max-keys-dev").value = rs.max_keys_per_device ?? 5;
     $("pol-max-devs-acct").value = rs.max_devices_per_account ?? 10;
+    if ($("pol-attestation-mode")) $("pol-attestation-mode").value = rs.attestation_mode || "strict";
     $("pol-issue-enabled").checked = rs.key_issue_enabled !== false;
     $("pol-require-google").checked = !!rs.require_google_id;
 
@@ -889,6 +890,7 @@
       default_profile_id: $("pol-default-profile").value.trim() || "qwen4-assistant",
       max_keys_per_device: Number($("pol-max-keys-dev").value),
       max_devices_per_account: Number($("pol-max-devs-acct").value),
+      attestation_mode: $("pol-attestation-mode") ? $("pol-attestation-mode").value : "strict",
       key_issue_enabled: $("pol-issue-enabled").checked,
       require_google_id: $("pol-require-google").checked,
       max_context_length: Number($("pol-max-ctx").value),

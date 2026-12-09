@@ -292,6 +292,14 @@
                 <label>Max Devices / Account</label>
                 <input type="number" id="pol-max-devs-acct" min="1" max="100" />
               </div>
+              <div class="field">
+                <label>Hardware Attestation Mode</label>
+                <select id="pol-attestation-mode">
+                  <option value="strict">strict (Enforce Hardware Attestation)</option>
+                  <option value="warn">warn (Log Failure, Allow)</option>
+                  <option value="off">off (Bypass Verification)</option>
+                </select>
+              </div>
               <div class="field check-field">
                 <label><input type="checkbox" id="pol-issue-enabled" /> Allow Client Key Issuance (<code>/v1/keys/issue</code>)</label>
               </div>
@@ -588,6 +596,6 @@
     </div>
   </div>
 
-  <script src="/admin/static/admin.js?v=7"></script>
+  <script src="/admin/static/admin.js?v=8"></script>
 </body>
 </html>

@@ -30,6 +30,19 @@ class Settings(BaseSettings):
     key_issue_hmac_secret: str = ""
     key_issue_require_hmac: bool = True
     key_issue_rate_limit_per_min: int = 30
+    key_issue_daily_new_accounts_per_ip: int = 10
+
+    # Hardware attestation (Android Keystore Key Attestation & iOS App Attest / DeviceCheck)
+    attestation_challenge_ttl_s: int = 120
+    attestation_allow_unlocked_bootloader: bool = False
+    android_allowed_packages: str = ""
+    android_allowed_cert_sha256: str = ""
+    ios_allowed_app_ids: str = ""
+    ios_allow_dev_attest: bool = False
+    apple_devicecheck_key_path: str = ""
+    apple_team_id: str = ""
+    apple_key_id: str = ""
+    apple_devicecheck_use_sandbox: bool = False
 
     # Comma-separated list of admin emails allowed via reverse-proxy headers (e.g. oauth2-proxy)
     admin_allowed_email: str = ""
@@ -60,6 +73,26 @@ class Settings(BaseSettings):
     @property
     def admin_allowed_email_set(self) -> set[str]:
         return {x.strip().lower() for x in self.admin_allowed_email.split(",") if x.strip()}
+
+    @property
+    def android_allowed_package_set(self) -> set[str]:
+        return {x.strip() for x in self.android_allowed_packages.split(",") if x.strip()}
+
+    @property
+    def android_allowed_cert_sha256_set(self) -> set[str]:
+        return {x.strip().lower().replace(":", "") for x in self.android_allowed_cert_sha256.split(",") if x.strip()}
+
+    @property
+    def ios_allowed_app_id_set(self) -> set[str]:
+        return {x.strip() for x in self.ios_allowed_app_ids.split(",") if x.strip()}
+
+    @property
+    def apple_devicecheck_configured(self) -> bool:
+        return bool(
+            self.apple_devicecheck_key_path.strip()
+            and self.apple_team_id.strip()
+            and self.apple_key_id.strip()
+        )
 
     def validate_security(self) -> None:
         """Fail fast at startup when required production secrets or admin controls are missing."""

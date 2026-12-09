@@ -183,6 +183,11 @@ CREATE TABLE IF NOT EXISTS credit_reservations (
 
 CREATE INDEX IF NOT EXISTS idx_credit_reservations_expires ON credit_reservations (expires_at);
 CREATE INDEX IF NOT EXISTS idx_credit_reservations_account ON credit_reservations (account_id);
+
+CREATE TABLE IF NOT EXISTS claimed_grants (
+    grant_key_hash      TEXT PRIMARY KEY,
+    claimed_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 """
 
 DEFAULT_RUNTIME_SETTINGS: dict[str, Any] = {
@@ -206,6 +211,7 @@ DEFAULT_RUNTIME_SETTINGS: dict[str, Any] = {
         "min_reserve_output_tokens": 128,
     },
     "key_issue_enabled": True,
+    "attestation_mode": "strict",          # strict | warn | off
 }
 
 DEFAULT_PROFILES: list[dict[str, Any]] = [

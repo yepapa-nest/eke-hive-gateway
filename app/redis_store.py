@@ -240,6 +240,26 @@ class RedisStore:
         res = await self._rl_script(keys=[f"ehg:rl:{bucket}"], args=[limit, window_s])
         return bool(int(res[0]) == 1), int(res[1])
 
+    async def create_attestation_challenge(self, challenge_id: str, payload: dict[str, Any], ttl_s: int = 120) -> None:
+        assert self.client is not None
+        await self.client.set(
+            f"ehg:att_chg:{challenge_id}",
+            json.dumps(payload, ensure_ascii=False),
+            ex=max(10, int(ttl_s)),
+        )
+
+    async def consume_attestation_challenge(self, challenge_id: str) -> dict[str, Any] | None:
+        """Atomically fetch and delete a one-time attestation challenge (prevents replay)."""
+        assert self.client is not None
+        raw = await self.client.getdel(f"ehg:att_chg:{challenge_id}")
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else None
+        except ValueError:
+            return None
+
     async def get_json(self, key: str) -> Any | None:
         assert self.client is not None
         raw = await self.client.get(f"ehg:cache:{key}")
