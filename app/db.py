@@ -1056,9 +1056,23 @@ class Database:
         assert self.pool is not None
         hours = max(1, min(720, int(hours)))
         bucket = "hour" if hours <= 72 else "day"
+        # Exclude unobserved TTFT (0) and legacy buffered single-chunk rows (e.g. buffered tool_calls
+        # where a multi-token completion arrived in a single chunk right before stream end, yielding
+        # physically impossible >2,500 tok/s single-stream decode spikes or inflated TTFT).
+        valid_ttft = (
+            "ttft_ms > 0 AND NOT ("
+            "completion_tokens >= 16 AND "
+            "(latency_ms <= ttft_ms OR (latency_ms - ttft_ms) * 2.5 < completion_tokens)"
+            ")"
+        )
+        valid_decode = (
+            "ttft_ms > 0 AND completion_tokens > 0 "
+            "AND (latency_ms - ttft_ms) >= 20 "
+            "AND (latency_ms - ttft_ms) * 2.5 >= completion_tokens"
+        )
         async with self.pool.acquire() as conn:
             summary = await conn.fetchrow(
-                """
+                f"""
                 SELECT
                     COUNT(*)::bigint AS total_requests,
                     COUNT(*) FILTER (WHERE status = 'ok')::bigint AS ok_requests,
@@ -1078,19 +1092,19 @@ class Database:
                     COALESCE(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY completion_tokens) FILTER (WHERE status = 'ok'), 0)::float AS p50_completion_tokens,
                     COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY completion_tokens) FILTER (WHERE status = 'ok'), 0)::float AS p95_completion_tokens,
                     COALESCE(MAX(completion_tokens) FILTER (WHERE status = 'ok'), 0)::bigint AS max_completion_tokens,
-                    COALESCE(AVG(ttft_ms) FILTER (WHERE status = 'ok' AND ttft_ms > 0), 0)::float AS avg_ttft_ms,
-                    COALESCE(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE status = 'ok' AND ttft_ms > 0), 0)::float AS p50_ttft_ms,
-                    COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE status = 'ok' AND ttft_ms > 0), 0)::float AS p95_ttft_ms,
+                    COALESCE(AVG(ttft_ms) FILTER (WHERE status = 'ok' AND {valid_ttft}), 0)::float AS avg_ttft_ms,
+                    COALESCE(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE status = 'ok' AND {valid_ttft}), 0)::float AS p50_ttft_ms,
+                    COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE status = 'ok' AND {valid_ttft}), 0)::float AS p95_ttft_ms,
                     COALESCE(AVG(latency_ms) FILTER (WHERE status = 'ok' AND latency_ms > 0), 0)::float AS avg_latency_ms,
                     COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY latency_ms) FILTER (WHERE status = 'ok' AND latency_ms > 0), 0)::float AS p95_latency_ms,
-                    COALESCE(SUM(completion_tokens) FILTER (WHERE status = 'ok' AND completion_tokens > 0 AND latency_ms > ttft_ms), 0)::bigint AS dec_tokens_sum,
-                    COALESCE(SUM(latency_ms - ttft_ms) FILTER (WHERE status = 'ok' AND completion_tokens > 0 AND latency_ms > ttft_ms), 0)::bigint AS dec_ms_sum,
+                    COALESCE(SUM(completion_tokens) FILTER (WHERE status = 'ok' AND {valid_decode}), 0)::bigint AS dec_tokens_sum,
+                    COALESCE(SUM(latency_ms - ttft_ms) FILTER (WHERE status = 'ok' AND {valid_decode}), 0)::bigint AS dec_ms_sum,
                     COALESCE(SUM(completion_tokens) FILTER (WHERE status = 'ok' AND completion_tokens > 0 AND latency_ms > 0), 0)::bigint AS e2e_tokens_sum,
                     COALESCE(SUM(latency_ms) FILTER (WHERE status = 'ok' AND completion_tokens > 0 AND latency_ms > 0), 0)::bigint AS e2e_ms_sum,
-                    COALESCE(SUM(GREATEST(prompt_tokens - cached_tokens, 0)) FILTER (WHERE status = 'ok' AND ttft_ms > 0 AND prompt_tokens > cached_tokens), 0)::bigint AS pf_tokens_sum,
-                    COALESCE(SUM(ttft_ms) FILTER (WHERE status = 'ok' AND ttft_ms > 0 AND prompt_tokens > cached_tokens), 0)::bigint AS pf_ms_sum,
-                    COALESCE(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY completion_tokens::float / ((latency_ms - ttft_ms)::float / 1000.0)) FILTER (WHERE status = 'ok' AND completion_tokens >= 16 AND latency_ms > ttft_ms), 0)::float AS p50_decode_tps,
-                    COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY completion_tokens::float / ((latency_ms - ttft_ms)::float / 1000.0)) FILTER (WHERE status = 'ok' AND completion_tokens >= 16 AND latency_ms > ttft_ms), 0)::float AS p95_decode_tps
+                    COALESCE(SUM(GREATEST(prompt_tokens - cached_tokens, 0)) FILTER (WHERE status = 'ok' AND {valid_ttft} AND prompt_tokens > cached_tokens), 0)::bigint AS pf_tokens_sum,
+                    COALESCE(SUM(ttft_ms) FILTER (WHERE status = 'ok' AND {valid_ttft} AND prompt_tokens > cached_tokens), 0)::bigint AS pf_ms_sum,
+                    COALESCE(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY completion_tokens::float / ((latency_ms - ttft_ms)::float / 1000.0)) FILTER (WHERE status = 'ok' AND completion_tokens >= 16 AND {valid_decode}), 0)::float AS p50_decode_tps,
+                    COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY completion_tokens::float / ((latency_ms - ttft_ms)::float / 1000.0)) FILTER (WHERE status = 'ok' AND completion_tokens >= 16 AND {valid_decode}), 0)::float AS p95_decode_tps
                 FROM usage_ledger
                 WHERE created_at >= NOW() - make_interval(hours => $1)
                 """,
@@ -1107,7 +1121,7 @@ class Database:
                 """
             )
             series_rows = await conn.fetch(
-                """
+                f"""
                 SELECT
                     date_trunc($1, created_at) AS ts,
                     COUNT(*)::bigint AS requests,
@@ -1117,9 +1131,9 @@ class Database:
                     COALESCE(SUM(cached_tokens), 0)::bigint AS cached_input,
                     COALESCE(SUM(completion_tokens), 0)::bigint AS output_tokens,
                     COALESCE(SUM(credits_charged), 0)::bigint AS credits,
-                    COALESCE(AVG(ttft_ms) FILTER (WHERE status = 'ok' AND ttft_ms > 0), 0)::float AS avg_ttft_ms,
-                    COALESCE(SUM(completion_tokens) FILTER (WHERE status = 'ok' AND completion_tokens > 0 AND latency_ms > ttft_ms), 0)::bigint AS dec_tokens_sum,
-                    COALESCE(SUM(latency_ms - ttft_ms) FILTER (WHERE status = 'ok' AND completion_tokens > 0 AND latency_ms > ttft_ms), 0)::bigint AS dec_ms_sum,
+                    COALESCE(AVG(ttft_ms) FILTER (WHERE status = 'ok' AND {valid_ttft}), 0)::float AS avg_ttft_ms,
+                    COALESCE(SUM(completion_tokens) FILTER (WHERE status = 'ok' AND {valid_decode}), 0)::bigint AS dec_tokens_sum,
+                    COALESCE(SUM(latency_ms - ttft_ms) FILTER (WHERE status = 'ok' AND {valid_decode}), 0)::bigint AS dec_ms_sum,
                     COALESCE(MAX(concurrency_at_start), 0)::int AS max_recorded_conc
                 FROM usage_ledger
                 WHERE created_at >= NOW() - make_interval(hours => $2)
@@ -1130,7 +1144,7 @@ class Database:
                 hours,
             )
             by_profile_rows = await conn.fetch(
-                """
+                f"""
                 SELECT
                     profile_id,
                     COUNT(*)::bigint AS requests,
@@ -1141,11 +1155,11 @@ class Database:
                     COALESCE(SUM(credits_charged), 0)::bigint AS credits,
                     COALESCE(AVG(prompt_tokens) FILTER (WHERE status = 'ok'), 0)::float AS avg_prompt_tokens,
                     COALESCE(AVG(completion_tokens) FILTER (WHERE status = 'ok'), 0)::float AS avg_completion_tokens,
-                    COALESCE(AVG(ttft_ms) FILTER (WHERE status = 'ok' AND ttft_ms > 0), 0)::float AS avg_ttft_ms,
-                    COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE status = 'ok' AND ttft_ms > 0), 0)::float AS p95_ttft_ms,
+                    COALESCE(AVG(ttft_ms) FILTER (WHERE status = 'ok' AND {valid_ttft}), 0)::float AS avg_ttft_ms,
+                    COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE status = 'ok' AND {valid_ttft}), 0)::float AS p95_ttft_ms,
                     COALESCE(AVG(latency_ms) FILTER (WHERE status = 'ok' AND latency_ms > 0), 0)::float AS avg_latency_ms,
-                    COALESCE(SUM(completion_tokens) FILTER (WHERE status = 'ok' AND completion_tokens > 0 AND latency_ms > ttft_ms), 0)::bigint AS dec_tokens_sum,
-                    COALESCE(SUM(latency_ms - ttft_ms) FILTER (WHERE status = 'ok' AND completion_tokens > 0 AND latency_ms > ttft_ms), 0)::bigint AS dec_ms_sum
+                    COALESCE(SUM(completion_tokens) FILTER (WHERE status = 'ok' AND {valid_decode}), 0)::bigint AS dec_tokens_sum,
+                    COALESCE(SUM(latency_ms - ttft_ms) FILTER (WHERE status = 'ok' AND {valid_decode}), 0)::bigint AS dec_ms_sum
                 FROM usage_ledger
                 WHERE created_at >= NOW() - make_interval(hours => $1)
                 GROUP BY profile_id
@@ -1154,7 +1168,7 @@ class Database:
                 hours,
             )
             by_concurrency_rows = await conn.fetch(
-                """
+                f"""
                 WITH win AS (
                     SELECT
                         id,
@@ -1217,12 +1231,12 @@ class Database:
                     COUNT(*)::bigint AS requests,
                     MAX(eff_conc)::int AS max_conc,
                     COALESCE(AVG(eff_ctx), 0)::float AS avg_active_ctx,
-                    COALESCE(AVG(ttft_ms) FILTER (WHERE ttft_ms > 0), 0)::float AS avg_ttft_ms,
-                    COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE ttft_ms > 0), 0)::float AS p95_ttft_ms,
+                    COALESCE(AVG(ttft_ms) FILTER (WHERE {valid_ttft}), 0)::float AS avg_ttft_ms,
+                    COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE {valid_ttft}), 0)::float AS p95_ttft_ms,
                     COALESCE(AVG(latency_ms) FILTER (WHERE latency_ms > 0), 0)::float AS avg_latency_ms,
                     COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY latency_ms) FILTER (WHERE latency_ms > 0), 0)::float AS p95_latency_ms,
-                    COALESCE(SUM(completion_tokens) FILTER (WHERE completion_tokens > 0 AND latency_ms > ttft_ms), 0)::bigint AS dec_tokens_sum,
-                    COALESCE(SUM(latency_ms - ttft_ms) FILTER (WHERE completion_tokens > 0 AND latency_ms > ttft_ms), 0)::bigint AS dec_ms_sum
+                    COALESCE(SUM(completion_tokens) FILTER (WHERE {valid_decode}), 0)::bigint AS dec_tokens_sum,
+                    COALESCE(SUM(latency_ms - ttft_ms) FILTER (WHERE {valid_decode}), 0)::bigint AS dec_ms_sum
                 FROM bucketed
                 GROUP BY sort_key, bucket
                 ORDER BY sort_key ASC
@@ -1230,7 +1244,7 @@ class Database:
                 hours,
             )
             by_context_rows = await conn.fetch(
-                """
+                f"""
                 WITH b AS (
                     SELECT
                         CASE
@@ -1263,11 +1277,11 @@ class Database:
                     COALESCE(SUM(prompt_tokens), 0)::bigint AS prompt_tokens,
                     COALESCE(SUM(cached_tokens), 0)::bigint AS cached_tokens,
                     COALESCE(AVG(completion_tokens), 0)::float AS avg_completion_tokens,
-                    COALESCE(AVG(ttft_ms) FILTER (WHERE ttft_ms > 0), 0)::float AS avg_ttft_ms,
-                    COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE ttft_ms > 0), 0)::float AS p95_ttft_ms,
+                    COALESCE(AVG(ttft_ms) FILTER (WHERE {valid_ttft}), 0)::float AS avg_ttft_ms,
+                    COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE {valid_ttft}), 0)::float AS p95_ttft_ms,
                     COALESCE(AVG(latency_ms) FILTER (WHERE latency_ms > 0), 0)::float AS avg_latency_ms,
-                    COALESCE(SUM(completion_tokens) FILTER (WHERE completion_tokens > 0 AND latency_ms > ttft_ms), 0)::bigint AS dec_tokens_sum,
-                    COALESCE(SUM(latency_ms - ttft_ms) FILTER (WHERE completion_tokens > 0 AND latency_ms > ttft_ms), 0)::bigint AS dec_ms_sum
+                    COALESCE(SUM(completion_tokens) FILTER (WHERE {valid_decode}), 0)::bigint AS dec_tokens_sum,
+                    COALESCE(SUM(latency_ms - ttft_ms) FILTER (WHERE {valid_decode}), 0)::bigint AS dec_ms_sum
                 FROM b
                 GROUP BY sort_key, bucket
                 ORDER BY sort_key ASC
@@ -1275,7 +1289,7 @@ class Database:
                 hours,
             )
             by_thinking_rows = await conn.fetch(
-                """
+                f"""
                 SELECT
                     CASE
                         WHEN thinking_applied IN ('off', 'none') THEN 'none'
@@ -1285,11 +1299,11 @@ class Database:
                     COUNT(*)::bigint AS requests,
                     COALESCE(AVG(prompt_tokens), 0)::float AS avg_prompt_tokens,
                     COALESCE(AVG(completion_tokens), 0)::float AS avg_completion_tokens,
-                    COALESCE(AVG(ttft_ms) FILTER (WHERE ttft_ms > 0), 0)::float AS avg_ttft_ms,
+                    COALESCE(AVG(ttft_ms) FILTER (WHERE {valid_ttft}), 0)::float AS avg_ttft_ms,
                     COALESCE(AVG(latency_ms) FILTER (WHERE latency_ms > 0), 0)::float AS avg_latency_ms,
                     COALESCE(SUM(credits_charged), 0)::bigint AS credits,
-                    COALESCE(SUM(completion_tokens) FILTER (WHERE completion_tokens > 0 AND latency_ms > ttft_ms), 0)::bigint AS dec_tokens_sum,
-                    COALESCE(SUM(latency_ms - ttft_ms) FILTER (WHERE completion_tokens > 0 AND latency_ms > ttft_ms), 0)::bigint AS dec_ms_sum
+                    COALESCE(SUM(completion_tokens) FILTER (WHERE {valid_decode}), 0)::bigint AS dec_tokens_sum,
+                    COALESCE(SUM(latency_ms - ttft_ms) FILTER (WHERE {valid_decode}), 0)::bigint AS dec_ms_sum
                 FROM usage_ledger
                 WHERE created_at >= NOW() - make_interval(hours => $1)
                   AND status = 'ok'

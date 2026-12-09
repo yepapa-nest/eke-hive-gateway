@@ -1327,7 +1327,7 @@
           <td class="num mono">${fmtNum(r.prompt_tokens)} <span class="muted">(${fmtNum(r.cached_tokens)})</span></td>
           <td class="num mono">${fmtNum(r.completion_tokens)}</td>
           <td class="num mono" style="font-weight:600;">${fmtNum(r.credits_charged)}</td>
-          <td class="num mono">${r.ttft_ms} / ${r.latency_ms} ms</td>
+          <td class="num mono">${r.ttft_ms > 0 ? r.ttft_ms : "—"} / ${r.latency_ms} ms</td>
           <td>${statusBadge(r.status)} <span class="mono muted" style="font-size:10.5px;">${r.http_status}</span>${errDetail}</td>
         </tr>
       `;

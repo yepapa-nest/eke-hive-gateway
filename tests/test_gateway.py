@@ -715,3 +715,94 @@ async def test_stream_ttft_ignores_initial_role_only_chunk(tmp_path):
                     await conn.execute("DELETE FROM accounts WHERE account_id = $1", created_account_id)
             async with app.state.gw.db.pool.acquire() as conn:
                 await conn.execute("DELETE FROM workers WHERE worker_id = $1", cfg.default_worker_id)
+
+
+@pytest.mark.skipif(not RUN_INTEGRATION, reason="Set EHG_RUN_INTEGRATION_TESTS=1 to run Redis/PostgreSQL tests")
+@pytest.mark.asyncio
+async def test_buffered_single_tool_call_chunk_does_not_skew_decode_tps(tmp_path):
+    """A single buffered tool_calls SSE delta must record ttft_ms=0 and must not inflate decode_tps."""
+    cfg = _make_integration_settings(tmp_path)
+    app = create_app(cfg)
+    created_account_id = None
+
+    class _BufferedToolStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"id":"cmpl-tool","choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\n'
+            await asyncio.sleep(0.12)
+            yield (
+                b'data: {"id":"cmpl-tool","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1",'
+                b'"type":"function","function":{"name":"search","arguments":"{\\"q\\":\\"test\\"}"}}]}}]}\n\n'
+            )
+            yield (
+                b'data: {"id":"cmpl-tool","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],'
+                b'"usage":{"prompt_tokens":4000,"completion_tokens":320,"prompt_tokens_details":{"cached_tokens":3500}}}\n\n'
+            )
+            yield b"data: [DONE]\n\n"
+
+    async def mock_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/health"):
+            return httpx.Response(200, json={"ok": True, "state": "ready", "daemon": {"sessions": 1, "resident": 10240, "slots": 10240}})
+        return httpx.Response(200, stream=_BufferedToolStream(), headers={"content-type": "text/event-stream"})
+
+    async with app.router.lifespan_context(app):
+        await app.state.gw.http_client.aclose()
+        app.state.gw.http_client = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
+
+        manual = await app.state.gw.db.create_manual_account_and_key(quota_credits=100_000, note="tool-ttft-test", label="tool-ttft-test")
+        created_account_id = manual["account_id"]
+        api_key = manual["api_key"]
+
+        try:
+            async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+                r = await client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json={"model": "qwen4-assistant", "messages": [{"role": "user", "content": "Search"}], "stream": True},
+                )
+                assert r.status_code == 200
+                assert "data: [DONE]" in r.text
+
+            async with app.state.gw.db.pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    "SELECT ttft_ms, latency_ms, completion_tokens, status FROM usage_ledger WHERE account_id = $1 ORDER BY created_at DESC LIMIT 1",
+                    created_account_id,
+                )
+            assert row is not None
+            assert row["status"] == "ok"
+            assert row["completion_tokens"] == 320
+            assert row["ttft_ms"] == 0
+            assert row["latency_ms"] >= 100
+
+            # Also verify legacy buffered rows in usage_ledger (ttft_ms ~= latency_ms - 1ms) do not spike overview decode_tps
+            await app.state.gw.db.settle_credits_and_log(
+                request_id=f"req_legacy_buf_{created_account_id[-6:]}",
+                node_id="test-node",
+                worker_id=cfg.default_worker_id,
+                account_id=created_account_id,
+                device_id_hash=None,
+                key_id=manual["key_id"],
+                profile_id="qwen4-assistant",
+                requested_model="qwen4-assistant",
+                prompt_tokens=20000,
+                cached_tokens=19500,
+                completion_tokens=1000,
+                credits_reserved=1500,
+                credits_charged=1500,
+                thinking_requested="high",
+                thinking_applied="high",
+                max_tokens_applied=32768,
+                status="ok",
+                http_status=200,
+                ttft_ms=2999,
+                latency_ms=3000,
+            )
+            ov = await app.state.gw.db.get_overview_stats(hours=1)
+            assert ov["summary"]["p95_decode_tps"] <= 2500.0
+            assert ov["summary"]["avg_decode_tps"] <= 2500.0
+        finally:
+            if created_account_id:
+                async with app.state.gw.db.pool.acquire() as conn:
+                    await conn.execute("DELETE FROM usage_ledger WHERE account_id = $1", created_account_id)
+                    await conn.execute("DELETE FROM accounts WHERE account_id = $1", created_account_id)
+            async with app.state.gw.db.pool.acquire() as conn:
+                await conn.execute("DELETE FROM workers WHERE worker_id = $1", cfg.default_worker_id)

@@ -680,7 +680,7 @@ async def _handle_non_stream(
             max_tokens_applied=eff.effective_max_tokens,
             status=status_label,
             http_status=http_status,
-            ttft_ms=latency_ms,
+            ttft_ms=0,
             latency_ms=latency_ms,
             error_code=error_code,
             error_message=error_msg,
@@ -705,7 +705,7 @@ async def _handle_non_stream(
             credits_remaining=remaining,
             status=status_label,
             http_status=http_status,
-            ttft_ms=latency_ms,
+            ttft_ms=0,
             latency_ms=latency_ms,
             error_code=error_code or None,
             error_message=error_msg or None,
@@ -1057,6 +1057,7 @@ async def _handle_stream(
         usage_seen = False
         done_seen = False
         delta_chunks = 0
+        first_delta_tool_only = False
         ttft_ms = 0
         status_label = "ok"
         stream_err_code = ""
@@ -1098,10 +1099,14 @@ async def _handle_stream(
                         choices = evt.get("choices")
                         if isinstance(choices, list) and choices:
                             delta = choices[0].get("delta")
-                            if isinstance(delta, dict) and (delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls")):
-                                if ttft_ms == 0:
-                                    ttft_ms = max(1, int((time.monotonic() - t_start) * 1000))
-                                delta_chunks += 1
+                            if isinstance(delta, dict):
+                                has_text = bool(delta.get("content") or delta.get("reasoning_content"))
+                                has_tool = bool(delta.get("tool_calls"))
+                                if has_text or has_tool:
+                                    if ttft_ms == 0:
+                                        ttft_ms = max(1, int((time.monotonic() - t_start) * 1000))
+                                        first_delta_tool_only = has_tool and not has_text
+                                    delta_chunks += 1
 
                 yield chunk
         except (asyncio.CancelledError, GeneratorExit):
@@ -1127,13 +1132,23 @@ async def _handle_stream(
                     logger.warning("Failed to close upstream stream for %s: %s", req_id, exc)
 
                 latency_ms = int((time.monotonic() - t_start) * 1000)
-                if ttft_ms == 0 and status_label == "ok":
-                    ttft_ms = latency_ms
                 if not usage_seen:
                     if status_label in ("cancelled", "ok"):
                         prompt_tok = eff.estimated_input_tokens
                         comp_tok = delta_chunks
                         cached_tok = 0
+                # Upstreams often buffer an entire tool-call block and emit it as a single SSE delta
+                # right before [DONE], making the observed delta timestamp reflect full completion
+                # rather than true first-token latency. Mark TTFT as unobserved (0) in that case.
+                buffered_single_chunk = (
+                    status_label == "ok"
+                    and delta_chunks == 1
+                    and (first_delta_tool_only or comp_tok >= 8)
+                )
+                if buffered_single_chunk:
+                    ttft_ms = 0
+                elif ttft_ms == 0 and status_label == "ok" and comp_tok == 0:
+                    ttft_ms = latency_ms
 
                 charged = 0 if status_label == "error" else compute_credits(prompt_tok, cached_tok, comp_tok, rates)
                 remaining_after_settle: int | None = None
