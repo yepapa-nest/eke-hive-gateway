@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import hashlib
 import json
 import logging
+import math
 import time
 from typing import Any
 
@@ -20,8 +22,70 @@ from app.redis_store import RedisStore
 from app.security import extract_bearer_token, extract_client_ip, generate_id
 
 _MAX_SSE_LINE_BUF = 1_048_576  # 1 MiB safety cap for unterminated SSE lines
+_FAILOVER_HTTP_STATUSES = frozenset({502, 503, 504})
+_FAILOVER_EXCEPTIONS = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.RemoteProtocolError,
+    httpx.WriteError,
+    httpx.PoolTimeout,
+)
+_STICKY_OVERLOAD_RATIO = 0.85
+_STICKY_OVERLOAD_PENDING = 2
+_CIRCUIT_BREAKER_TTL_S = 15
+_MAX_FAILOVER_ATTEMPTS = 2
 
 logger = logging.getLogger("eke_hive_gateway.proxy")
+
+
+def _rendezvous_rank(sticky_key: str, worker_id: str, weight: int) -> float:
+    """Weighted Rendezvous (HRW) score; lower is more preferred."""
+    digest = hashlib.sha256(f"{sticky_key}:{worker_id}".encode("utf-8")).digest()
+    u = (int.from_bytes(digest[:8], "big") + 1) / ((1 << 64) + 1)
+    return -math.log(u) / max(1, int(weight or 100))
+
+
+def extract_sticky_key(request: Request, raw_body: dict[str, Any], key_ctx: dict[str, Any]) -> str:
+    """Derive a Zero-PII conversation stickiness hash so multi-turn chats stay on the same worker."""
+    acct = str(key_ctx.get("account_id") or "")
+    for hdr in ("x-session-id", "x-conversation-id", "x-hive-session"):
+        val = (request.headers.get(hdr) or "").strip()
+        if val:
+            return hashlib.sha256(f"hdr:{acct}:{val[:256]}".encode("utf-8")).hexdigest()[:32]
+    for field in ("session_id", "conversation_id", "user"):
+        val = raw_body.get(field)
+        if isinstance(val, str) and 1 <= len(val.strip()) <= 256:
+            return hashlib.sha256(f"fld:{acct}:{val.strip()}".encode("utf-8")).hexdigest()[:32]
+    meta = raw_body.get("metadata")
+    if isinstance(meta, dict):
+        sid = meta.get("session_id") or meta.get("conversation_id")
+        if isinstance(sid, str) and 1 <= len(sid.strip()) <= 256:
+            return hashlib.sha256(f"meta:{acct}:{sid.strip()}".encode("utf-8")).hexdigest()[:32]
+    msgs = raw_body.get("messages")
+    if isinstance(msgs, list) and msgs:
+        parts: list[str] = [acct]
+        seen_user = False
+        for m in msgs[:4]:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role") or "")
+            if role not in ("system", "developer", "user"):
+                continue
+            if role == "user" and seen_user:
+                break
+            if role == "user":
+                seen_user = True
+            content = m.get("content")
+            if isinstance(content, str):
+                parts.append(f"{role}:{content[:512]}")
+            elif isinstance(content, list):
+                for item in content[:4]:
+                    if isinstance(item, dict) and isinstance(item.get("text"), str):
+                        parts.append(f"{role}:{item['text'][:256]}")
+                        break
+        if len(parts) > 1:
+            return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:32]
+    return hashlib.sha256(f"key:{key_ctx.get('key_id') or acct}".encode("utf-8")).hexdigest()[:32]
 
 
 class GatewayState:
@@ -97,8 +161,12 @@ class GatewayState:
         key_id: str,
         est_ctx: int,
         runtime_settings: dict[str, Any],
+        sticky_key: str = "",
+        exclude_workers: set[str] | None = None,
     ) -> tuple[dict[str, Any] | None, str]:
-        workers = [w for w in await self.get_workers() if w.get("enabled")]
+        excluded = exclude_workers or set()
+        enabled_workers = [w for w in await self.get_workers() if w.get("enabled")]
+        workers = [w for w in enabled_workers if str(w["worker_id"]) not in excluded]
         if not workers:
             return None, "no_enabled_workers"
 
@@ -108,41 +176,86 @@ class GatewayState:
         profile_max = int(profile.get("max_concurrent", 10))
         global_ctx_max = int(conc.get("max_active_ctx_tokens", 280_000))
 
-        # Score workers by health telemetry + spare concurrency ratio
-        scored: list[tuple[float, dict[str, Any]]] = []
+        # Collect health, circuit-breaker state, Redis load, and live worker telemetry
+        candidates: list[dict[str, Any]] = []
         for w in workers:
-            wid = w["worker_id"]
+            wid = str(w["worker_id"])
             tel = await self.redis.get_worker_telemetry(wid)
-            healthy = True if tel is None else bool(tel.get("healthy", True))
+            circuit_open = await self.redis.is_worker_circuit_open(wid)
+            healthy = (not circuit_open) and (True if tel is None else bool(tel.get("healthy", True)))
             cur_w, cur_c = await self.redis.get_worker_load(wid)
             w_max = max(1, int(w.get("max_concurrent", 10)))
-            c_max = max(1, int(w.get("max_active_ctx", global_ctx_max)))
+            w_ctx_raw = int(w.get("max_active_ctx") or 0)
+            # Worker-specific active context cap takes precedence over global default (allows heterogeneous GPUs)
+            w_ctx_max = w_ctx_raw if w_ctx_raw > 0 else global_ctx_max
+            c_max = max(1, w_ctx_max or 280_000)
             load_ratio = max(cur_w / w_max, cur_c / c_max)
-            score = (0.0 if healthy else 100.0) + load_ratio - (int(w.get("weight", 100)) * 1e-4)
-            scored.append((score, w))
-        scored.sort(key=lambda x: x[0])
+            pending = int((tel or {}).get("pending_requests") or 0)
+            pending_pen = min(0.5, max(0, pending) * 0.08)
+            exp_res = int((tel or {}).get("experts_resident") or 0)
+            exp_tot = int((tel or {}).get("experts_total") or 0)
+            evict_pen = (0.25 * (1.0 - exp_res / exp_tot)) if (exp_tot > 0 and 0 <= exp_res < exp_tot) else 0.0
+            eff_load = load_ratio + pending_pen + evict_pen
+            hrw = _rendezvous_rank(sticky_key, wid, int(w.get("weight", 100))) if sticky_key else -(int(w.get("weight", 100)) * 1e-4)
+            candidates.append(
+                {
+                    "worker": w,
+                    "wid": wid,
+                    "healthy": healthy,
+                    "w_max": int(w.get("max_concurrent", global_max if global_max > 0 else 10)),
+                    "w_ctx_max": w_ctx_max,
+                    "load_ratio": load_ratio,
+                    "pending": pending,
+                    "eff_load": eff_load,
+                    "hrw": hrw,
+                }
+            )
+
+        multi_worker = len(enabled_workers) > 1
+        home_wid: str | None = None
+        if multi_worker and sticky_key:
+            healthy_cands = [c for c in candidates if c["healthy"]]
+            if healthy_cands:
+                home_wid = min(healthy_cands, key=lambda c: c["hrw"])["wid"]
+
+        def _sort_key(c: dict[str, Any]) -> tuple[int, float, float]:
+            if not c["healthy"]:
+                return (2, c["eff_load"], c["hrw"])
+            if home_wid and c["wid"] == home_wid and c["load_ratio"] < _STICKY_OVERLOAD_RATIO and c["pending"] <= _STICKY_OVERLOAD_PENDING:
+                return (0, c["eff_load"], c["hrw"])
+            return (1, c["eff_load"], c["hrw"])
+
+        candidates.sort(key=_sort_key)
 
         last_reason = "server_busy"
-        for _, w in scored:
-            wid = w["worker_id"]
-            w_max = int(w.get("max_concurrent", global_max))
-            w_ctx_max = min(int(w.get("max_active_ctx", global_ctx_max)), global_ctx_max) if global_ctx_max > 0 else int(w.get("max_active_ctx", 0))
+        for c in candidates:
+            w = c["worker"]
+            wid = c["wid"]
             ok, reason, cur_w, cur_c = await self.redis.acquire_slot(
                 req_id=req_id,
                 worker_id=wid,
                 profile_id=str(profile["profile_id"]),
                 key_id=key_id,
                 est_ctx=est_ctx,
-                worker_max=w_max,
-                ctx_max=w_ctx_max,
+                worker_max=c["w_max"],
+                ctx_max=c["w_ctx_max"],
                 profile_max=profile_max,
                 key_max=key_max,
                 global_max=global_max,
             )
             if ok:
+                if excluded:
+                    routing_mode = "failover"
+                elif not multi_worker:
+                    routing_mode = "single"
+                elif home_wid and wid == home_wid and c["healthy"] and c["load_ratio"] < _STICKY_OVERLOAD_RATIO and c["pending"] <= _STICKY_OVERLOAD_PENDING:
+                    routing_mode = "sticky"
+                else:
+                    routing_mode = "spillover"
                 w_out = dict(w)
                 w_out["_slot_concurrency"] = cur_w
                 w_out["_slot_active_ctx"] = cur_c
+                w_out["_routing_mode"] = routing_mode
                 return w_out, "ok"
             last_reason = reason
             if reason in ("per_key_concurrency", "global_concurrency"):
@@ -445,13 +558,15 @@ async def handle_chat_completions(request: Request, state: GatewayState):
 
     assert eff is not None
 
-    # 1) Atomic Redis concurrency dual-limit slot acquisition
+    # 1) Atomic Redis concurrency dual-limit slot acquisition (with Zero-PII sticky routing)
+    sticky_key = extract_sticky_key(request, raw_body, key_ctx)
     worker, slot_reason = await state.select_worker_and_acquire(
         req_id=req_id,
         profile=profile,
         key_id=key_ctx["key_id"],
         est_ctx=eff.estimated_input_tokens,
         runtime_settings=runtime_settings,
+        sticky_key=sticky_key,
     )
     if worker is None:
         msg = f"Gateway capacity busy ({slot_reason}). Please retry shortly."
@@ -486,6 +601,7 @@ async def handle_chat_completions(request: Request, state: GatewayState):
     worker_id = str(worker["worker_id"])
     slot_concurrency = int(worker.get("_slot_concurrency", 0))
     slot_active_ctx = int(worker.get("_slot_active_ctx", 0))
+    routing_mode = str(worker.get("_routing_mode", "single"))
 
     # 2) Atomic PostgreSQL credit reservation (with TTL-tracked orphan recovery row)
     reserved_ok, remaining_after = await state.db.reserve_credits(
@@ -567,6 +683,7 @@ async def handle_chat_completions(request: Request, state: GatewayState):
     resp_headers = {
         "X-Gateway-Request-Id": req_id,
         "X-Gateway-Worker": worker_id,
+        "X-Gateway-Routing": routing_mode,
         "X-Gateway-Profile": eff.profile_id,
         "X-Gateway-Thinking-Applied": eff.thinking_applied,
         "X-Gateway-Max-Tokens-Applied": str(eff.effective_max_tokens),
@@ -594,6 +711,9 @@ async def handle_chat_completions(request: Request, state: GatewayState):
             t_start=t_start,
             concurrency_at_start=slot_concurrency,
             active_ctx_at_start=slot_active_ctx,
+            profile=profile,
+            runtime_settings=runtime_settings,
+            sticky_key=sticky_key,
         )
 
     return await _handle_stream(
@@ -611,7 +731,64 @@ async def handle_chat_completions(request: Request, state: GatewayState):
         t_start=t_start,
         concurrency_at_start=slot_concurrency,
         active_ctx_at_start=slot_active_ctx,
+        profile=profile,
+        runtime_settings=runtime_settings,
+        sticky_key=sticky_key,
     )
+
+
+async def _failover_worker(
+    *,
+    state: GatewayState,
+    req_id: str,
+    failed_worker_id: str,
+    eff: EffectivePolicy,
+    key_ctx: dict[str, Any],
+    profile: dict[str, Any] | None,
+    runtime_settings: dict[str, Any] | None,
+    sticky_key: str,
+    exclude_workers: set[str],
+    reason: str,
+    can_retry: bool,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Open circuit breaker on failed worker, release its slot, and try acquiring another worker."""
+    exclude_workers.add(failed_worker_id)
+    with anyio.CancelScope(shield=True):
+        await state.redis.mark_worker_unhealthy(failed_worker_id, reason=reason, ttl_s=_CIRCUIT_BREAKER_TTL_S)
+        try:
+            await asyncio.wait_for(
+                state.redis.release_slot(
+                    req_id=req_id,
+                    worker_id=failed_worker_id,
+                    profile_id=eff.profile_id,
+                    key_id=key_ctx["key_id"],
+                ),
+                timeout=5.0,
+            )
+        except Exception:
+            logger.exception("Failed to release Redis slot during failover for %s", req_id)
+    if not can_retry or profile is None or runtime_settings is None:
+        return None, True
+    next_worker, _ = await state.select_worker_and_acquire(
+        req_id=req_id,
+        profile=profile,
+        key_id=key_ctx["key_id"],
+        est_ctx=eff.estimated_input_tokens,
+        runtime_settings=runtime_settings,
+        sticky_key=sticky_key,
+        exclude_workers=exclude_workers,
+    )
+    if next_worker is None:
+        return None, True
+    log_event(
+        "chat.failover",
+        request_id=req_id,
+        node_id=state.settings.gateway_node_id,
+        from_worker=failed_worker_id,
+        to_worker=str(next_worker["worker_id"]),
+        reason=reason,
+    )
+    return next_worker, False
 
 
 async def _handle_non_stream(
@@ -629,6 +806,9 @@ async def _handle_non_stream(
     t_start: float,
     concurrency_at_start: int = 0,
     active_ctx_at_start: int = 0,
+    profile: dict[str, Any] | None = None,
+    runtime_settings: dict[str, Any] | None = None,
+    sticky_key: str = "",
 ) -> JSONResponse:
     prompt_tok = 0
     cached_tok = 0
@@ -636,8 +816,61 @@ async def _handle_non_stream(
     status_label = "ok"
     http_status = 200
     payload_out: Any = None
+    slot_released = False
+    exclude_workers: set[str] = set()
+    failovers_left = _MAX_FAILOVER_ATTEMPTS
     try:
-        up = await state.http_client.post(upstream_url, json=eff.transformed_body, headers=upstream_headers)
+        while True:
+            try:
+                up = await state.http_client.post(upstream_url, json=eff.transformed_body, headers=upstream_headers)
+            except _FAILOVER_EXCEPTIONS as exc:
+                next_w, slot_released = await _failover_worker(
+                    state=state,
+                    req_id=req_id,
+                    failed_worker_id=worker_id,
+                    eff=eff,
+                    key_ctx=key_ctx,
+                    profile=profile,
+                    runtime_settings=runtime_settings,
+                    sticky_key=sticky_key,
+                    exclude_workers=exclude_workers,
+                    reason=type(exc).__name__,
+                    can_retry=failovers_left > 0,
+                )
+                if next_w is not None:
+                    failovers_left -= 1
+                    worker_id = str(next_w["worker_id"])
+                    upstream_url = str(next_w["upstream_url"]).rstrip("/") + "/v1/chat/completions"
+                    concurrency_at_start = int(next_w.get("_slot_concurrency", 0))
+                    active_ctx_at_start = int(next_w.get("_slot_active_ctx", 0))
+                    resp_headers["X-Gateway-Worker"] = worker_id
+                    resp_headers["X-Gateway-Routing"] = "failover"
+                    continue
+                raise
+            if up.status_code in _FAILOVER_HTTP_STATUSES and failovers_left > 0:
+                next_w, slot_released = await _failover_worker(
+                    state=state,
+                    req_id=req_id,
+                    failed_worker_id=worker_id,
+                    eff=eff,
+                    key_ctx=key_ctx,
+                    profile=profile,
+                    runtime_settings=runtime_settings,
+                    sticky_key=sticky_key,
+                    exclude_workers=exclude_workers,
+                    reason=f"upstream_http_{up.status_code}",
+                    can_retry=True,
+                )
+                if next_w is not None:
+                    failovers_left -= 1
+                    worker_id = str(next_w["worker_id"])
+                    upstream_url = str(next_w["upstream_url"]).rstrip("/") + "/v1/chat/completions"
+                    concurrency_at_start = int(next_w.get("_slot_concurrency", 0))
+                    active_ctx_at_start = int(next_w.get("_slot_active_ctx", 0))
+                    resp_headers["X-Gateway-Worker"] = worker_id
+                    resp_headers["X-Gateway-Routing"] = "failover"
+                    continue
+            break
         http_status = up.status_code
         latency_ms = int((time.monotonic() - t_start) * 1000)
         try:
@@ -817,19 +1050,20 @@ async def _handle_non_stream(
             )
         return _openai_error(502, "upstream_unreachable", f"Upstream Eke Hive worker unreachable: {type(exc).__name__}", "server_error")
     finally:
-        with anyio.CancelScope(shield=True):
-            try:
-                await asyncio.wait_for(
-                    state.redis.release_slot(
-                        req_id=req_id,
-                        worker_id=worker_id,
-                        profile_id=eff.profile_id,
-                        key_id=key_ctx["key_id"],
-                    ),
-                    timeout=5.0,
-                )
-            except Exception:
-                logger.exception("Failed to release Redis slot for non-stream request %s", req_id)
+        if not slot_released:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await asyncio.wait_for(
+                        state.redis.release_slot(
+                            req_id=req_id,
+                            worker_id=worker_id,
+                            profile_id=eff.profile_id,
+                            key_id=key_ctx["key_id"],
+                        ),
+                        timeout=5.0,
+                    )
+                except Exception:
+                    logger.exception("Failed to release Redis slot for non-stream request %s", req_id)
 
 
 async def _handle_stream(
@@ -848,128 +1082,259 @@ async def _handle_stream(
     t_start: float,
     concurrency_at_start: int = 0,
     active_ctx_at_start: int = 0,
+    profile: dict[str, Any] | None = None,
+    runtime_settings: dict[str, Any] | None = None,
+    sticky_key: str = "",
 ):
-    stream_ctx = state.http_client.stream("POST", upstream_url, json=eff.transformed_body, headers=upstream_headers)
-    try:
-        up = await stream_ctx.__aenter__()
-    except asyncio.CancelledError:
-        latency_ms = int((time.monotonic() - t_start) * 1000)
-        with anyio.CancelScope(shield=True):
-            try:
-                await asyncio.wait_for(
-                    state.db.settle_credits_and_log(
-                        request_id=req_id,
-                        node_id=state.settings.gateway_node_id,
-                        worker_id=worker_id,
-                        account_id=key_ctx["account_id"],
-                        device_id_hash=key_ctx["device_id_hash"],
-                        key_id=key_ctx["key_id"],
-                        profile_id=eff.profile_id,
-                        requested_model=requested_model,
-                        prompt_tokens=0,
-                        cached_tokens=0,
-                        completion_tokens=0,
-                        credits_reserved=eff.estimated_reserve_credits,
-                        credits_charged=0,
-                        thinking_requested=eff.thinking_requested,
-                        thinking_applied=eff.thinking_applied,
-                        max_tokens_applied=eff.effective_max_tokens,
-                        status="cancelled",
-                        http_status=499,
-                        ttft_ms=0,
-                        latency_ms=latency_ms,
-                        error_code="client_cancelled",
-                        error_message="Client disconnected while connecting to upstream worker.",
-                        concurrency_at_start=concurrency_at_start,
-                        active_ctx_at_start=active_ctx_at_start,
-                    ),
-                    timeout=10.0,
+    slot_released = False
+    exclude_workers: set[str] = set()
+    failovers_left = _MAX_FAILOVER_ATTEMPTS
+    stream_ctx = None
+    up = None
+    while True:
+        stream_ctx = state.http_client.stream("POST", upstream_url, json=eff.transformed_body, headers=upstream_headers)
+        try:
+            up = await stream_ctx.__aenter__()
+        except asyncio.CancelledError:
+            latency_ms = int((time.monotonic() - t_start) * 1000)
+            with anyio.CancelScope(shield=True):
+                try:
+                    await asyncio.wait_for(
+                        state.db.settle_credits_and_log(
+                            request_id=req_id,
+                            node_id=state.settings.gateway_node_id,
+                            worker_id=worker_id,
+                            account_id=key_ctx["account_id"],
+                            device_id_hash=key_ctx["device_id_hash"],
+                            key_id=key_ctx["key_id"],
+                            profile_id=eff.profile_id,
+                            requested_model=requested_model,
+                            prompt_tokens=0,
+                            cached_tokens=0,
+                            completion_tokens=0,
+                            credits_reserved=eff.estimated_reserve_credits,
+                            credits_charged=0,
+                            thinking_requested=eff.thinking_requested,
+                            thinking_applied=eff.thinking_applied,
+                            max_tokens_applied=eff.effective_max_tokens,
+                            status="cancelled",
+                            http_status=499,
+                            ttft_ms=0,
+                            latency_ms=latency_ms,
+                            error_code="client_cancelled",
+                            error_message="Client disconnected while connecting to upstream worker.",
+                            concurrency_at_start=concurrency_at_start,
+                            active_ctx_at_start=active_ctx_at_start,
+                        ),
+                        timeout=10.0,
+                    )
+                except Exception:
+                    logger.exception("Failed to settle cancelled stream connect for %s", req_id)
+                if not slot_released:
+                    try:
+                        await asyncio.wait_for(
+                            state.redis.release_slot(req_id=req_id, worker_id=worker_id, profile_id=eff.profile_id, key_id=key_ctx["key_id"]),
+                            timeout=5.0,
+                        )
+                    except Exception:
+                        logger.exception("Failed to release Redis slot on cancelled stream connect for %s", req_id)
+                log_event(
+                    "chat.done",
+                    request_id=req_id,
+                    node_id=state.settings.gateway_node_id,
+                    worker_id=worker_id,
+                    account_id=key_ctx["account_id"],
+                    key_prefix=key_ctx["key_prefix"],
+                    profile_id=eff.profile_id,
+                    requested_model=requested_model,
+                    stream=True,
+                    status="cancelled",
+                    http_status=499,
+                    latency_ms=latency_ms,
+                    error_code="client_cancelled",
                 )
-            except Exception:
-                logger.exception("Failed to settle cancelled stream connect for %s", req_id)
-            try:
-                await asyncio.wait_for(
-                    state.redis.release_slot(req_id=req_id, worker_id=worker_id, profile_id=eff.profile_id, key_id=key_ctx["key_id"]),
-                    timeout=5.0,
+            raise
+        except Exception as exc:
+            if isinstance(exc, _FAILOVER_EXCEPTIONS):
+                next_w, slot_released = await _failover_worker(
+                    state=state,
+                    req_id=req_id,
+                    failed_worker_id=worker_id,
+                    eff=eff,
+                    key_ctx=key_ctx,
+                    profile=profile,
+                    runtime_settings=runtime_settings,
+                    sticky_key=sticky_key,
+                    exclude_workers=exclude_workers,
+                    reason=type(exc).__name__,
+                    can_retry=failovers_left > 0,
                 )
-            except Exception:
-                logger.exception("Failed to release Redis slot on cancelled stream connect for %s", req_id)
-            log_event(
-                "chat.done",
-                request_id=req_id,
-                node_id=state.settings.gateway_node_id,
-                worker_id=worker_id,
-                account_id=key_ctx["account_id"],
-                key_prefix=key_ctx["key_prefix"],
-                profile_id=eff.profile_id,
-                requested_model=requested_model,
-                stream=True,
-                status="cancelled",
-                http_status=499,
-                latency_ms=latency_ms,
-                error_code="client_cancelled",
+                if next_w is not None:
+                    failovers_left -= 1
+                    worker_id = str(next_w["worker_id"])
+                    upstream_url = str(next_w["upstream_url"]).rstrip("/") + "/v1/chat/completions"
+                    concurrency_at_start = int(next_w.get("_slot_concurrency", 0))
+                    active_ctx_at_start = int(next_w.get("_slot_active_ctx", 0))
+                    resp_headers["X-Gateway-Worker"] = worker_id
+                    resp_headers["X-Gateway-Routing"] = "failover"
+                    continue
+            err_msg = f"{type(exc).__name__}: {exc}"[:240]
+            latency_ms = int((time.monotonic() - t_start) * 1000)
+            with anyio.CancelScope(shield=True):
+                try:
+                    await asyncio.wait_for(
+                        state.db.settle_credits_and_log(
+                            request_id=req_id,
+                            node_id=state.settings.gateway_node_id,
+                            worker_id=worker_id,
+                            account_id=key_ctx["account_id"],
+                            device_id_hash=key_ctx["device_id_hash"],
+                            key_id=key_ctx["key_id"],
+                            profile_id=eff.profile_id,
+                            requested_model=requested_model,
+                            prompt_tokens=0,
+                            cached_tokens=0,
+                            completion_tokens=0,
+                            credits_reserved=eff.estimated_reserve_credits,
+                            credits_charged=0,
+                            thinking_requested=eff.thinking_requested,
+                            thinking_applied=eff.thinking_applied,
+                            max_tokens_applied=eff.effective_max_tokens,
+                            status="error",
+                            http_status=502,
+                            ttft_ms=0,
+                            latency_ms=latency_ms,
+                            error_code="upstream_unreachable",
+                            error_message=err_msg,
+                            concurrency_at_start=concurrency_at_start,
+                            active_ctx_at_start=active_ctx_at_start,
+                        ),
+                        timeout=10.0,
+                    )
+                except Exception:
+                    logger.exception("Failed to settle unreachable stream request %s", req_id)
+                if not slot_released:
+                    try:
+                        await asyncio.wait_for(
+                            state.redis.release_slot(req_id=req_id, worker_id=worker_id, profile_id=eff.profile_id, key_id=key_ctx["key_id"]),
+                            timeout=5.0,
+                        )
+                    except Exception:
+                        logger.exception("Failed to release Redis slot on unreachable stream request %s", req_id)
+                log_event(
+                    "chat.done",
+                    request_id=req_id,
+                    node_id=state.settings.gateway_node_id,
+                    worker_id=worker_id,
+                    account_id=key_ctx["account_id"],
+                    key_prefix=key_ctx["key_prefix"],
+                    profile_id=eff.profile_id,
+                    requested_model=requested_model,
+                    stream=True,
+                    status="error",
+                    http_status=502,
+                    latency_ms=latency_ms,
+                    error_code="upstream_unreachable",
+                    error_message=err_msg,
+                )
+            return _openai_error(502, "upstream_unreachable", f"Upstream Eke Hive worker unreachable: {type(exc).__name__}", "server_error")
+
+        if up.status_code in _FAILOVER_HTTP_STATUSES and failovers_left > 0:
+            err_bytes = b""
+            with anyio.CancelScope(shield=True):
+                try:
+                    err_bytes = await asyncio.wait_for(up.aread(), timeout=5.0)
+                except Exception:
+                    err_bytes = b""
+                try:
+                    await asyncio.wait_for(stream_ctx.__aexit__(None, None, None), timeout=5.0)
+                except Exception:
+                    pass
+            next_w, slot_released = await _failover_worker(
+                state=state,
+                req_id=req_id,
+                failed_worker_id=worker_id,
+                eff=eff,
+                key_ctx=key_ctx,
+                profile=profile,
+                runtime_settings=runtime_settings,
+                sticky_key=sticky_key,
+                exclude_workers=exclude_workers,
+                reason=f"upstream_http_{up.status_code}",
+                can_retry=True,
             )
-        raise
-    except Exception as exc:
-        err_msg = f"{type(exc).__name__}: {exc}"[:240]
-        latency_ms = int((time.monotonic() - t_start) * 1000)
-        with anyio.CancelScope(shield=True):
+            if next_w is not None:
+                failovers_left -= 1
+                worker_id = str(next_w["worker_id"])
+                upstream_url = str(next_w["upstream_url"]).rstrip("/") + "/v1/chat/completions"
+                concurrency_at_start = int(next_w.get("_slot_concurrency", 0))
+                active_ctx_at_start = int(next_w.get("_slot_active_ctx", 0))
+                resp_headers["X-Gateway-Worker"] = worker_id
+                resp_headers["X-Gateway-Routing"] = "failover"
+                continue
+            # No alternate worker available: settle and return the upstream error directly
+            latency_ms = int((time.monotonic() - t_start) * 1000)
             try:
-                await asyncio.wait_for(
-                    state.db.settle_credits_and_log(
-                        request_id=req_id,
-                        node_id=state.settings.gateway_node_id,
-                        worker_id=worker_id,
-                        account_id=key_ctx["account_id"],
-                        device_id_hash=key_ctx["device_id_hash"],
-                        key_id=key_ctx["key_id"],
-                        profile_id=eff.profile_id,
-                        requested_model=requested_model,
-                        prompt_tokens=0,
-                        cached_tokens=0,
-                        completion_tokens=0,
-                        credits_reserved=eff.estimated_reserve_credits,
-                        credits_charged=0,
-                        thinking_requested=eff.thinking_requested,
-                        thinking_applied=eff.thinking_applied,
-                        max_tokens_applied=eff.effective_max_tokens,
-                        status="error",
-                        http_status=502,
-                        ttft_ms=0,
-                        latency_ms=latency_ms,
-                        error_code="upstream_unreachable",
-                        error_message=err_msg,
-                        concurrency_at_start=concurrency_at_start,
-                        active_ctx_at_start=active_ctx_at_start,
-                    ),
-                    timeout=10.0,
-                )
+                body = json.loads(err_bytes)
             except Exception:
-                logger.exception("Failed to settle unreachable stream request %s", req_id)
-            try:
-                await asyncio.wait_for(
-                    state.redis.release_slot(req_id=req_id, worker_id=worker_id, profile_id=eff.profile_id, key_id=key_ctx["key_id"]),
-                    timeout=5.0,
-                )
-            except Exception:
-                logger.exception("Failed to release Redis slot on unreachable stream request %s", req_id)
-            log_event(
-                "chat.done",
-                request_id=req_id,
-                node_id=state.settings.gateway_node_id,
-                worker_id=worker_id,
-                account_id=key_ctx["account_id"],
-                key_prefix=key_ctx["key_prefix"],
-                profile_id=eff.profile_id,
-                requested_model=requested_model,
-                stream=True,
-                status="error",
-                http_status=502,
-                latency_ms=latency_ms,
-                error_code="upstream_unreachable",
-                error_message=err_msg,
+                body = {"error": {"message": err_bytes.decode("utf-8", "replace")[:500], "type": "upstream_error"}}
+            err_msg = (
+                str(body["error"].get("message") or "")[:240]
+                if isinstance(body, dict) and isinstance(body.get("error"), dict)
+                else err_bytes.decode("utf-8", "replace")[:240]
             )
-        return _openai_error(502, "upstream_unreachable", f"Upstream Eke Hive worker unreachable: {type(exc).__name__}", "server_error")
+            err_code = f"upstream_http_{up.status_code}"
+            with anyio.CancelScope(shield=True):
+                try:
+                    await asyncio.wait_for(
+                        state.db.settle_credits_and_log(
+                            request_id=req_id,
+                            node_id=state.settings.gateway_node_id,
+                            worker_id=worker_id,
+                            account_id=key_ctx["account_id"],
+                            device_id_hash=key_ctx["device_id_hash"],
+                            key_id=key_ctx["key_id"],
+                            profile_id=eff.profile_id,
+                            requested_model=requested_model,
+                            prompt_tokens=0,
+                            cached_tokens=0,
+                            completion_tokens=0,
+                            credits_reserved=eff.estimated_reserve_credits,
+                            credits_charged=0,
+                            thinking_requested=eff.thinking_requested,
+                            thinking_applied=eff.thinking_applied,
+                            max_tokens_applied=eff.effective_max_tokens,
+                            status="error",
+                            http_status=up.status_code,
+                            ttft_ms=0,
+                            latency_ms=latency_ms,
+                            error_code=err_code,
+                            error_message=err_msg,
+                            concurrency_at_start=concurrency_at_start,
+                            active_ctx_at_start=active_ctx_at_start,
+                        ),
+                        timeout=10.0,
+                    )
+                except Exception:
+                    logger.exception("Failed to settle upstream HTTP %s stream error for %s", up.status_code, req_id)
+                log_event(
+                    "chat.done",
+                    request_id=req_id,
+                    node_id=state.settings.gateway_node_id,
+                    worker_id=worker_id,
+                    account_id=key_ctx["account_id"],
+                    key_prefix=key_ctx["key_prefix"],
+                    profile_id=eff.profile_id,
+                    requested_model=requested_model,
+                    stream=True,
+                    status="error",
+                    http_status=up.status_code,
+                    latency_ms=latency_ms,
+                    error_code=err_code,
+                    error_message=err_msg,
+                )
+            return JSONResponse(status_code=up.status_code, content=body, headers=resp_headers)
+        break
 
     if up.status_code >= 400:
         err_bytes = b""

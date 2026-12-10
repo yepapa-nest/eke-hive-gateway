@@ -297,6 +297,36 @@ class RedisStore:
         except ValueError:
             return None
 
+    async def mark_worker_unhealthy(self, worker_id: str, reason: str = "connect_failed", ttl_s: int = 15) -> None:
+        """Open a short circuit breaker for a worker that just failed pre-response."""
+        if self.client is None:
+            return
+        try:
+            payload = {"reason": reason[:120], "ts": int(time.time())}
+            await self.client.set(
+                f"ehg:circuit:worker:{worker_id}",
+                json.dumps(payload, ensure_ascii=False),
+                ex=max(3, int(ttl_s)),
+            )
+        except Exception:
+            pass
+
+    async def is_worker_circuit_open(self, worker_id: str) -> bool:
+        if self.client is None:
+            return False
+        try:
+            return bool(await self.client.exists(f"ehg:circuit:worker:{worker_id}"))
+        except Exception:
+            return False
+
+    async def clear_worker_circuit(self, worker_id: str) -> None:
+        if self.client is None:
+            return
+        try:
+            await self.client.delete(f"ehg:circuit:worker:{worker_id}")
+        except Exception:
+            pass
+
     async def heartbeat_node(self, node_id: str, role: str, public_url: str) -> None:
         assert self.client is not None
         payload = {

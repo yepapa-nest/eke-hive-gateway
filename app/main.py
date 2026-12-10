@@ -227,6 +227,8 @@ async def _poll_workers_loop(state: GatewayState, stop_evt: asyncio.Event) -> No
                 except Exception as exc:
                     tel["error"] = type(exc).__name__
                 await state.redis.set_worker_telemetry(wid, tel, ttl_s=60)
+                if tel.get("healthy"):
+                    await state.redis.clear_worker_circuit(wid)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

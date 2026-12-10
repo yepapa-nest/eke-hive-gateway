@@ -95,13 +95,18 @@ async def admin_overview(
         )
 
     conc = settings_map.get("concurrency_limits") or {}
+    cfg_global_max = int(conc.get("max_concurrent_requests", 10))
+    cfg_global_ctx = int(conc.get("max_active_ctx_tokens", 280_000))
+    enabled_workers = [w for w in worker_live if w.get("enabled")]
+    eff_max_conc = cfg_global_max if cfg_global_max > 0 else sum(int(w.get("max_concurrent") or 0) for w in enabled_workers)
+    eff_max_ctx = sum((int(w.get("max_active_ctx") or 0) or cfg_global_ctx) for w in enabled_workers) if enabled_workers else cfg_global_ctx
     return {
         **stats,
         "live": {
             "global_inflight": global_inflight,
-            "max_concurrent_requests": int(conc.get("max_concurrent_requests", 10)),
+            "max_concurrent_requests": eff_max_conc,
             "total_active_ctx_tokens": total_active_ctx,
-            "max_active_ctx_tokens": int(conc.get("max_active_ctx_tokens", 280_000)),
+            "max_active_ctx_tokens": eff_max_ctx,
             "db_ok": await state.db.ping(),
             "redis_ok": await state.redis.ping(),
             "nodes": nodes,

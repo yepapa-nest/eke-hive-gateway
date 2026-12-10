@@ -14,6 +14,7 @@ from httpx import ASGITransport
 from app.config import Settings
 from app.main import AuditLogMiddleware, create_app
 from app.policy import apply_request_policy, compute_credits, estimate_prompt_tokens
+from app.proxy import _rendezvous_rank, extract_sticky_key
 from app.redis_store import RedisStore
 from app.security import (
     extract_client_ip_from_headers,
@@ -844,3 +845,173 @@ async def test_buffered_single_tool_call_chunk_does_not_skew_decode_tps(tmp_path
                     await conn.execute("DELETE FROM accounts WHERE account_id = $1", created_account_id)
             async with app.state.gw.db.pool.acquire() as conn:
                 await conn.execute("DELETE FROM workers WHERE worker_id = $1", cfg.default_worker_id)
+
+
+def test_sticky_key_multi_turn_consistency_and_hrw():
+    class _DummyReq:
+        def __init__(self, headers=None):
+            self.headers = headers or {}
+
+    key_ctx = {"account_id": "acct_demo_1", "key_id": "key_demo_1"}
+    turn1 = {"messages": [{"role": "system", "content": "You are helpful."}, {"role": "user", "content": "Explain CUDA VMM."}]}
+    turn2 = {
+        "messages": [
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Explain CUDA VMM."},
+            {"role": "assistant", "content": "CUDA VMM separates VA from physical memory."},
+            {"role": "user", "content": "Give an example."},
+        ]
+    }
+    other = {"messages": [{"role": "system", "content": "You are helpful."}, {"role": "user", "content": "Write a poem."}]}
+
+    k1 = extract_sticky_key(_DummyReq(), turn1, key_ctx)
+    k2 = extract_sticky_key(_DummyReq(), turn2, key_ctx)
+    k_other = extract_sticky_key(_DummyReq(), other, key_ctx)
+    k_hdr = extract_sticky_key(_DummyReq({"x-session-id": "conv-abc"}), turn1, key_ctx)
+    assert k1 == k2
+    assert k1 != k_other
+    assert k_hdr != k1
+
+    # Weighted HRW must be deterministic and give higher weight lower average score
+    r1 = _rendezvous_rank(k1, "worker-a", 100)
+    r2 = _rendezvous_rank(k1, "worker-a", 100)
+    assert r1 == r2
+    assert _rendezvous_rank(k1, "worker-a", 200) < r1
+
+
+@pytest.mark.skipif(not RUN_INTEGRATION, reason="Set EHG_RUN_INTEGRATION_TESTS=1 to run DB+Redis integration tests")
+@pytest.mark.asyncio
+async def test_multi_worker_sticky_routing_and_transparent_failover(tmp_path):
+    cfg = _make_integration_settings(tmp_path)
+    cfg.default_worker_id = f"worker-sticky-a-{uuid.uuid4().hex[:6]}"
+    w_a = cfg.default_worker_id
+    w_b = f"worker-sticky-b-{uuid.uuid4().hex[:6]}"
+    app = create_app(cfg)
+
+    created_account_id = None
+    prev_settings = None
+    prev_enabled_ids: list[str] = []
+    fail_hosts: set[str] = set()
+    hit_hosts: list[str] = []
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        if request.url.path.endswith("/health"):
+            return httpx.Response(200, json={"ok": True, "state": "ready", "daemon": {"pending_requests": 0, "resident": 10240, "slots": 10240}})
+        hit_hosts.append(host)
+        if host in fail_hosts:
+            raise httpx.ConnectError("simulated worker down", request=request)
+        body = json.loads(request.content.decode("utf-8"))
+        if body.get("stream"):
+            sse = (
+                'data: {"id":"cmpl-fo","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}\n\n'
+                'data: {"id":"cmpl-fo","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],'
+                '"usage":{"prompt_tokens":20,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":0}}}\n\n'
+                "data: [DONE]\n\n"
+            )
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse.encode("utf-8"))
+        return httpx.Response(
+            200,
+            json={
+                "id": "cmpl-ns",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 0}},
+            },
+        )
+
+    async with app.router.lifespan_context(app):
+        await app.state.gw.http_client.aclose()
+        app.state.gw.http_client = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
+
+        prev_settings = await app.state.gw.db.get_runtime_settings()
+        existing_workers = await app.state.gw.db.list_workers()
+        prev_enabled_ids = [w["worker_id"] for w in existing_workers if w.get("enabled") and w["worker_id"] not in (w_a, w_b)]
+
+        manual = await app.state.gw.db.create_manual_account_and_key(quota_credits=100_000, note="sticky-fo-test", label="sticky-fo-test")
+        created_account_id = manual["account_id"]
+        api_key = manual["api_key"]
+
+        try:
+            # Isolate test to our two workers and test global_max=0 (auto-sum per-worker capacity)
+            for eid in prev_enabled_ids:
+                await app.state.gw.db.upsert_worker(eid, {"enabled": False})
+            await app.state.gw.db.upsert_worker(
+                w_a,
+                {"name": "Alpha", "upstream_url": "http://worker-alpha.local:8434", "max_concurrent": 8, "max_active_ctx": 400_000, "weight": 100, "enabled": True},
+            )
+            await app.state.gw.db.upsert_worker(
+                w_b,
+                {"name": "Beta", "upstream_url": "http://worker-beta.local:8434", "max_concurrent": 8, "max_active_ctx": 400_000, "weight": 100, "enabled": True},
+            )
+            conc = dict(prev_settings.get("concurrency_limits") or {})
+            conc["max_concurrent_requests"] = 0
+            await app.state.gw.db.update_runtime_settings({"concurrency_limits": conc})
+            await app.state.gw.invalidate_all_caches()
+            await app.state.gw.redis.clear_worker_circuit(w_a)
+            await app.state.gw.redis.clear_worker_circuit(w_b)
+            await app.state.gw.redis.set_worker_telemetry(w_a, {"healthy": True, "pending_requests": 0, "experts_resident": 10240, "experts_total": 10240})
+            await app.state.gw.redis.set_worker_telemetry(w_b, {"healthy": True, "pending_requests": 0, "experts_resident": 10240, "experts_total": 10240})
+
+            conv_turn1 = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hello sticky test"}]
+            conv_turn2 = conv_turn1 + [{"role": "assistant", "content": "Hi"}, {"role": "user", "content": "Second turn"}]
+
+            async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+                # 1) Multi-turn sticky routing lands on the exact same home worker
+                r1 = await client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json={"model": "qwen4-assistant", "messages": conv_turn1, "stream": False},
+                )
+                assert r1.status_code == 200
+                home_worker = r1.headers["x-gateway-worker"]
+                assert home_worker in (w_a, w_b)
+                assert r1.headers.get("x-gateway-routing") == "sticky"
+
+                r2 = await client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json={"model": "qwen4-assistant", "messages": conv_turn2, "stream": False},
+                )
+                assert r2.status_code == 200
+                assert r2.headers["x-gateway-worker"] == home_worker
+                assert r2.headers.get("x-gateway-routing") == "sticky"
+
+                # 2) Home worker dies -> streaming request transparently fails over to the surviving worker + opens circuit breaker
+                home_host = "worker-alpha.local" if home_worker == w_a else "worker-beta.local"
+                other_worker = w_b if home_worker == w_a else w_a
+                fail_hosts.add(home_host)
+
+                r3 = await client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json={"model": "qwen4-assistant", "messages": conv_turn2, "stream": True},
+                )
+                assert r3.status_code == 200
+                assert "data: [DONE]" in r3.text
+                assert r3.headers["x-gateway-worker"] == other_worker
+                assert r3.headers.get("x-gateway-routing") == "failover"
+                assert await app.state.gw.redis.is_worker_circuit_open(home_worker)
+
+                # 3) Subsequent request immediately avoids the circuit-broken worker without hitting it
+                hits_before = len(hit_hosts)
+                r4 = await client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json={"model": "qwen4-assistant", "messages": conv_turn2, "stream": False},
+                )
+                assert r4.status_code == 200
+                assert r4.headers["x-gateway-worker"] == other_worker
+                assert hit_hosts[hits_before:] == [("worker-beta.local" if other_worker == w_b else "worker-alpha.local")]
+        finally:
+            await app.state.gw.redis.clear_worker_circuit(w_a)
+            await app.state.gw.redis.clear_worker_circuit(w_b)
+            if prev_settings is not None:
+                await app.state.gw.db.update_runtime_settings({"concurrency_limits": prev_settings["concurrency_limits"]})
+            for eid in prev_enabled_ids:
+                await app.state.gw.db.upsert_worker(eid, {"enabled": True})
+            async with app.state.gw.db.pool.acquire() as conn:
+                if created_account_id:
+                    await conn.execute("DELETE FROM usage_ledger WHERE account_id = $1", created_account_id)
+                    await conn.execute("DELETE FROM accounts WHERE account_id = $1", created_account_id)
+                await conn.execute("DELETE FROM workers WHERE worker_id = ANY($1::text[])", [w_a, w_b])
+            await app.state.gw.invalidate_all_caches()
