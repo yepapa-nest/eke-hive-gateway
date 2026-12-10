@@ -360,6 +360,18 @@ def apply_request_policy(
             out["max_thinking_tokens"] = effective_think_tok
     out["chat_template_kwargs"] = ctk
 
+    # Opt-in mode-separated sampling defaults (fills only omitted client fields when enabled)
+    msd = runtime_settings.get("mode_sampling_defaults")
+    if isinstance(msd, dict) and bool(msd.get("enabled", False)):
+        preset_key = "non_thinking" if applied_lv == "none" else "thinking"
+        preset = msd.get(preset_key)
+        if isinstance(preset, dict):
+            for field in ("temperature", "top_p", "top_k", "presence_penalty"):
+                if field not in out or out.get(field) is None:
+                    val = preset.get(field)
+                    if val is not None:
+                        out[field] = val
+
     hanja = bool(profile.get("hanja_filter", True))
     if "hanja_filter" not in out:
         # Omit hanja_filter when profile enables it so Eke Hive applies its soft server

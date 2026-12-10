@@ -212,6 +212,21 @@ DEFAULT_RUNTIME_SETTINGS: dict[str, Any] = {
     },
     "key_issue_enabled": True,
     "attestation_mode": "strict",          # strict | warn | off
+    "mode_sampling_defaults": {
+        "enabled": True,                   # fills omitted sampling fields per thinking mode (never overrides client params)
+        "thinking": {
+            "temperature": 1.0,
+            "top_p": 0.95,
+            "top_k": 20,
+            "presence_penalty": 0.0,
+        },
+        "non_thinking": {
+            "temperature": 0.7,
+            "top_p": 0.80,
+            "top_k": 20,
+            "presence_penalty": 1.5,
+        },
+    },
 }
 
 DEFAULT_PROFILES: list[dict[str, Any]] = [

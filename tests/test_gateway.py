@@ -125,6 +125,44 @@ def test_policy_clamping_and_credit_math():
     assert err_dev is None and eff_dev is not None
     assert eff_dev.transformed_body.get("hanja_filter") is False
 
+    # 1c) Mode-separated sampling defaults: disabled leaves fields untouched; enabled fills omitted fields without overriding explicit client params
+    assert "temperature" not in eff_none.transformed_body
+    assert "presence_penalty" not in eff_none.transformed_body
+    rs_msd_off = {**rs, "mode_sampling_defaults": {"enabled": False}}
+    eff_msd_dis, err_msd_dis = apply_request_policy(
+        {"model": "qwen4-assistant", "messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "none"},
+        profile, rs_msd_off, {}, available_credits=30_000_000, quota_credits=30_000_000,
+    )
+    assert err_msd_dis is None and eff_msd_dis is not None
+    assert "temperature" not in eff_msd_dis.transformed_body
+    rs_msd = {
+        **rs,
+        "mode_sampling_defaults": {
+            "enabled": True,
+            "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0},
+            "non_thinking": {"temperature": 0.7, "top_p": 0.80, "top_k": 20, "presence_penalty": 1.5},
+        },
+    }
+    eff_msd_off, err_msd_off = apply_request_policy(
+        {"model": "qwen4-assistant", "messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "none"},
+        profile, rs_msd, {}, available_credits=30_000_000, quota_credits=30_000_000,
+    )
+    assert err_msd_off is None and eff_msd_off is not None
+    assert eff_msd_off.transformed_body["temperature"] == 0.7
+    assert eff_msd_off.transformed_body["top_p"] == 0.80
+    assert eff_msd_off.transformed_body["top_k"] == 20
+    assert eff_msd_off.transformed_body["presence_penalty"] == 1.5
+
+    eff_msd_on, err_msd_on = apply_request_policy(
+        {"model": "qwen4-assistant", "messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "high", "temperature": 0.0},
+        profile, rs_msd, {}, available_credits=30_000_000, quota_credits=30_000_000,
+    )
+    assert err_msd_on is None and eff_msd_on is not None
+    assert eff_msd_on.transformed_body["temperature"] == 0.0  # explicit client param preserved
+    assert eff_msd_on.transformed_body["top_p"] == 0.95
+    assert eff_msd_on.transformed_body["top_k"] == 20
+    assert eff_msd_on.transformed_body["presence_penalty"] == 0.0
+
     # 2) quota=0 -> 402
     eff2, err2 = apply_request_policy(body, profile, rs, {}, available_credits=0, quota_credits=0)
     assert eff2 is None
