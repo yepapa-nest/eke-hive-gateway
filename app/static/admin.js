@@ -324,10 +324,10 @@
     const maxConc = Math.max(1, Number(live.max_concurrent_requests || 10));
     const maxCtx = Number(live.max_active_ctx_tokens || 0);
     const liveConcPct = Math.round(((live.global_inflight || 0) / maxConc) * 100);
+    const liveCtxPct = maxCtx > 0 ? Math.round(((live.total_active_ctx_tokens || 0) / maxCtx) * 100) : null;
     if (liveConcPct >= 90) risks.push(t("sig_live_conc_sat", { cur: live.global_inflight, max: maxConc }));
     else if (liveConcPct >= 75) watches.push(t("sig_live_conc_high", { cur: live.global_inflight, max: maxConc }));
-    if (maxCtx > 0) {
-      const liveCtxPct = Math.round(((live.total_active_ctx_tokens || 0) / maxCtx) * 100);
+    if (liveCtxPct !== null) {
       if (liveCtxPct >= 90) risks.push(t("sig_ctx_sat", { pct: liveCtxPct }));
       else if (liveCtxPct >= 75) watches.push(t("sig_ctx_high", { pct: liveCtxPct }));
     }
@@ -416,7 +416,9 @@
     const metaBits = [
       t("radar_meta_window", { w: fmtWindowLabel(state.hours) }),
       t("radar_meta_load", { cur: live.global_inflight || 0, max: maxConc, pct: liveConcPct }),
-      t("radar_meta_ctx", { pct: liveCtxPct }),
+      liveCtxPct !== null
+        ? t("radar_meta_ctx", { pct: liveCtxPct })
+        : t("radar_meta_ctx_unbounded", { cur: fmtCompact(live.total_active_ctx_tokens || 0) }),
       t("radar_meta_decode", { tps: (s.avg_decode_tps ?? 0).toFixed(1) }),
     ];
 
