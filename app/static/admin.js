@@ -220,7 +220,7 @@
       renderOverviewData(state.lastOverview);
     } else {
       $("live-inflight-pill").textContent = t("pill_inflight", { cur: 0, max: 10 });
-      $("live-ctx-pill").textContent = t("pill_active_ctx", { cur: 0, max: "280K" });
+      $("live-ctx-pill").textContent = t("pill_active_ctx", { cur: 0, max: "∞" });
     }
     if (state.lastPolicy) renderPolicyData(state.lastPolicy);
     if (state.lastIdentities) renderIdentitiesData(state.lastIdentities);
@@ -1359,7 +1359,7 @@
   // Boot: apply detected/saved language first, then restore tab/drawer from URL
   i18n.applyStatic(document);
   $("live-inflight-pill").textContent = t("pill_inflight", { cur: 0, max: 10 });
-  $("live-ctx-pill").textContent = t("pill_active_ctx", { cur: 0, max: "280K" });
+  $("live-ctx-pill").textContent = t("pill_active_ctx", { cur: 0, max: "∞" });
 
   loadMe();
   const initialRoute = parseRoute(window.location.pathname, window.location.search);

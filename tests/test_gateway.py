@@ -3,8 +3,12 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
+import shutil
+import subprocess
 import time
 import uuid
+from pathlib import Path
 
 import httpx
 import pytest
@@ -1146,3 +1150,254 @@ async def test_redis_acquire_slot_unlimited_ctx(tmp_path):
         await store.release_slot(req_id=r1, worker_id=wid, profile_id=prof, key_id=key)
         await store.release_slot(req_id=r2, worker_id=wid, profile_id=prof, key_id=key)
         await store.close()
+
+
+def test_admin_static_i18n_and_dom_integrity():
+    """Verify admin HTML/JS/i18n cross-references have zero missing keys or DOM IDs."""
+    static_dir = Path(__file__).resolve().parent.parent / "app" / "static"
+    html = (static_dir / "admin.html").read_text(encoding="utf-8")
+    js = (static_dir / "admin.js").read_text(encoding="utf-8")
+    i18n = (static_dir / "admin_i18n.js").read_text(encoding="utf-8")
+
+    en_match = re.search(r"en:\s*\{(.*?)\n    \},\s*\n\s*ko:", i18n, re.S)
+    ko_match = re.search(r"ko:\s*\{(.*?)\n    \},?\s*\n\s*\};", i18n, re.S)
+    assert en_match and ko_match, "failed to locate en/ko blocks in admin_i18n.js"
+
+    en_keys = set(re.findall(r"^\s*([a-zA-Z0-9_]+):", en_match.group(1), re.M))
+    ko_keys = set(re.findall(r"^\s*([a-zA-Z0-9_]+):", ko_match.group(1), re.M))
+    assert en_keys == ko_keys, f"EN/KO key mismatch: only_en={en_keys - ko_keys}, only_ko={ko_keys - en_keys}"
+
+    html_i18n_keys = set(re.findall(r'data-i18n(?:-[a-z]+)?="([^"]+)"', html))
+    js_i18n_keys = set(re.findall(r'\bt\(\s*"([^"]+)"', js))
+    missing_keys = (html_i18n_keys | js_i18n_keys) - en_keys
+    assert not missing_keys, f"Missing i18n keys: {sorted(missing_keys)}"
+
+    html_ids = set(re.findall(r'\bid="([^"]+)"', html))
+    dynamic_ids = set(re.findall(r'\bid="([^"]+)"', js))
+    js_refs = set(re.findall(r'\$\(\s*"([^"]+)"\s*\)', js))
+    missing_ids = js_refs - (html_ids | dynamic_ids)
+    assert not missing_ids, f"Missing DOM element IDs referenced by admin.js: {sorted(missing_ids)}"
+
+
+def test_admin_js_runtime_renders_all_views():
+    """Run admin_i18n.js + admin.js in Node across all routes and unbounded/bounded ctx modes."""
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node binary not available")
+
+    static_dir = Path(__file__).resolve().parent.parent / "app" / "static"
+    for fname in ("admin_i18n.js", "admin.js"):
+        chk = subprocess.run([node_bin, "--check", str(static_dir / fname)], capture_output=True, text=True)
+        assert chk.returncode == 0, f"syntax error in {fname}: {chk.stderr}"
+
+    harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const staticDir = process.argv[1];
+const i18nSrc = fs.readFileSync(staticDir + "/admin_i18n.js", "utf8");
+const adminSrc = fs.readFileSync(staticDir + "/admin.js", "utf8");
+
+function makeOverview(maxCtx, empty = false) {
+  return {
+    summary: empty ? {
+      total_requests: 0, ok_requests: 0, success_rate_pct: 0, quota_rejected: 0, rate_limited: 0, error_requests: 0,
+      credits_charged: 0, cache_hit_pct: 0, cached_tokens: 0, prompt_tokens: 0, completion_tokens: 0, uncached_input_tokens: 0,
+      avg_ttft_ms: 0, p50_ttft_ms: 0, p95_ttft_ms: 0, avg_latency_ms: 0, p95_latency_ms: 0,
+      avg_decode_tps: 0, p50_decode_tps: 0, p95_decode_tps: 0, avg_e2e_tps: 0, avg_prefill_tps: 0,
+      avg_prompt_tokens: 0, p50_prompt_tokens: 0, p95_prompt_tokens: 0, avg_uncached_input_tokens: 0,
+      avg_completion_tokens: 0, p50_completion_tokens: 0, p95_completion_tokens: 0, max_completion_tokens: 0, peak_concurrency: 0,
+    } : {
+      total_requests: 120, ok_requests: 118, success_rate_pct: 98.3, quota_rejected: 0, rate_limited: 1, error_requests: 1,
+      credits_charged: 50000, cache_hit_pct: 84.5, cached_tokens: 1000000, prompt_tokens: 1200000,
+      completion_tokens: 15000, uncached_input_tokens: 200000, avg_ttft_ms: 420, p50_ttft_ms: 210, p95_ttft_ms: 1800,
+      avg_latency_ms: 950, p95_latency_ms: 3500, avg_decode_tps: 310.4, p50_decode_tps: 320.1, p95_decode_tps: 440.2,
+      avg_e2e_tps: 85.2, avg_prefill_tps: 16200, avg_prompt_tokens: 10000, p50_prompt_tokens: 8000, p95_prompt_tokens: 45000,
+      avg_uncached_input_tokens: 1600, avg_completion_tokens: 125, p50_completion_tokens: 90, p95_completion_tokens: 350,
+      max_completion_tokens: 1200, peak_concurrency: 3,
+    },
+    inventory: { active_accounts: 5, total_accounts: 8, active_devices: 6, active_keys: 6 },
+    runtime_settings: { credit_rates: { uncached_input: 1, cached_input: 0, output: 1 } },
+    live: {
+      db_ok: true, redis_ok: true, global_inflight: empty ? 0 : 1, max_concurrent_requests: 8,
+      total_active_ctx_tokens: empty ? 0 : 142500, max_active_ctx_tokens: maxCtx,
+      workers: empty ? [] : [{
+        worker_id: "worker-1", name: "Worker 1", enabled: true, max_concurrent: 8, max_active_ctx: maxCtx,
+        active_requests: 1, active_ctx_tokens: 142500, weight: 100, upstream_url: "http://127.0.0.1:8001",
+        telemetry: { healthy: true, vram_used_mib: 45883, vram_total_mib: 97340, experts_resident: 10240, experts_total: 10240, pending_requests: 0 }
+      }],
+      nodes: [{ node_id: "node-1", role: "all", public_url: "https://gateway.example.com" }],
+    },
+    timeseries: empty ? [] : [
+      { bucket: "2026-12-11T10:00:00Z", requests: 10, prompt_tokens: 50000, cached_tokens: 40000, completion_tokens: 1200, avg_decode_tps: 320.5, avg_ttft_ms: 250, p95_ttft_ms: 900 },
+      { bucket: "2026-12-11T11:00:00Z", requests: 15, prompt_tokens: 75000, cached_tokens: 60000, completion_tokens: 1800, avg_decode_tps: 305.2, avg_ttft_ms: 300, p95_ttft_ms: 1100 },
+    ],
+    by_concurrency: empty ? [] : [
+      { bucket: "c=1", requests: 80, share_pct: 66.7, avg_decode_tps: 350.0, avg_ttft_ms: 210, p95_ttft_ms: 900, avg_latency_ms: 600, p95_latency_ms: 1800, avg_active_ctx: 20000 },
+      { bucket: "c=2..3", requests: 40, share_pct: 33.3, avg_decode_tps: 280.0, avg_ttft_ms: 420, p95_ttft_ms: 1900, avg_latency_ms: 1100, p95_latency_ms: 3200, avg_active_ctx: 90000 },
+    ],
+    by_context: empty ? [] : [
+      { bucket: "0-8K", requests: 50, share_pct: 41.7, cache_hit_pct: 70.0, avg_decode_tps: 360.0, avg_ttft_ms: 180, p95_ttft_ms: 500, avg_latency_ms: 520 },
+      { bucket: "32K-128K", requests: 70, share_pct: 58.3, cache_hit_pct: 91.2, avg_decode_tps: 290.0, avg_ttft_ms: 510, p95_ttft_ms: 2100, avg_latency_ms: 1200 },
+    ],
+    by_thinking: empty ? [] : [
+      { mode: "none", requests: 60, share_pct: 50.0, avg_prompt_tokens: 9000, avg_completion_tokens: 90, avg_decode_tps: 360.0, avg_latency_ms: 480, credits: 20000, credit_share_pct: 40.0 },
+      { mode: "high", requests: 60, share_pct: 50.0, avg_prompt_tokens: 11000, avg_completion_tokens: 160, avg_decode_tps: 310.0, avg_latency_ms: 1300, credits: 30000, credit_share_pct: 60.0 },
+    ],
+    error_breakdown: empty ? [] : [
+      { status: "upstream_error", http_status: 503, error_code: "worker_concurrency", count: 1, share_pct: 0.83, last_seen: "2026-12-11T10:30:00Z", sample_message: "Gateway capacity busy" },
+    ],
+    by_profile: empty ? [] : [
+      { profile_id: "default", requests: 120, prompt_tokens: 1200000, cache_hit_pct: 84.5, completion_tokens: 15000, avg_prompt_tokens: 10000, avg_completion_tokens: 125, avg_decode_tps: 310.4, avg_ttft_ms: 420, p95_ttft_ms: 1800, credits: 50000 },
+    ],
+  };
+}
+
+const samplePolicy = {
+  runtime_settings: {
+    default_quota_credits: 30000000,
+    max_context_length: 262144,
+    max_thinking_level: "high",
+    attestation_mode: "strict",
+    credit_rates: { uncached_input: 1, cached_input: 0, output: 1 },
+    concurrency_limits: { max_concurrent_requests: 10, max_active_ctx_tokens: 0, per_key_concurrency: 4, min_reserve_output_tokens: 128 },
+    mode_sampling_defaults: {
+      enabled: true,
+      thinking_on: { temperature: 1.0, top_p: 0.95, top_k: 20, presence_penalty: 0.0 },
+      thinking_off: { temperature: 0.7, top_p: 0.8, top_k: 20, presence_penalty: 1.5 },
+    },
+  },
+  profiles: [{
+    profile_id: "default", display_name: "Default", upstream_model: "local-model",
+    default_thinking: "low", max_thinking_level: "high", default_max_tokens: 8192,
+    max_tokens_cap: 32768, max_thinking_tokens: 16384, max_concurrent: 10, enabled: true,
+  }],
+};
+
+const sampleIdentities = {
+  total: 1,
+  items: [{
+    account_id: "acc_test1", auth_provider: "attestation", provider_sub_hint: "abcd1234",
+    device_count: 1, platforms: "android", active_key_count: 1,
+    used_credits: 1000, quota_credits: 30000000, reqs_24h: 12, status: "active",
+    last_used_at: "2026-12-11T10:30:00Z", note: "test",
+  }],
+};
+
+const sampleDetail = {
+  account: {
+    account_id: "acc_test1", auth_provider: "attestation", provider_sub_hint: "abcd1234",
+    created_at: "2026-12-10T00:00:00Z", quota_credits: 30000000, used_credits: 1000,
+    reserved_credits: 0, status: "active", note: "test", override_json: {},
+  },
+  devices: [{ device_id_hash: "h1", device_hint: "dev1", platform: "android", app_version: "1.0.0", status: "active" }],
+  keys: [{ key_id: "k1", key_prefix: "ehg_live_test", label: "default", status: "active", created_at: "2026-12-10T00:00:00Z", last_used_at: "2026-12-11T10:30:00Z" }],
+  tickets: [],
+  recent_ledger: [],
+};
+
+const sampleLedger = {
+  total: 1,
+  items: [{
+    request_id: "req_1", created_at: "2026-12-11T10:30:00Z", account_id: "acc_test1", device_hint: "dev1",
+    profile_id: "default", requested_model: "default", worker_id: "worker-1", max_tokens_applied: 8192,
+    thinking_requested: "high", thinking_applied: "high", prompt_tokens: 1000, cached_tokens: 500,
+    completion_tokens: 50, credits_charged: 550, ttft_ms: 120, latency_ms: 420, status: "ok", http_status: 200,
+  }],
+};
+
+async function runCase({ pathname, maxCtx, empty, lang }) {
+  const elems = new Map();
+  const unhandled = [];
+  function getEl(id) {
+    if (!elems.has(id)) {
+      elems.set(id, {
+        id, textContent: "", innerHTML: "", className: "", value: "", checked: false,
+        style: {}, dataset: {},
+        classList: { add(){}, remove(){}, toggle(){}, contains(){ return false; } },
+        addEventListener(){},
+        querySelector(){ return getEl(id + "__q"); },
+        querySelectorAll(){ return []; },
+        setAttribute(){},
+      });
+    }
+    return elems.get(id);
+  }
+
+  const origListener = process.listeners("unhandledRejection");
+  const onRejection = (err) => unhandled.push(err);
+  process.on("unhandledRejection", onRejection);
+  try {
+    const sbox = {
+      window: {
+        location: { pathname, search: "", hash: "" },
+        history: { replaceState(){}, pushState(){} },
+        addEventListener(){},
+      },
+      document: {
+        documentElement: { lang },
+        getElementById: getEl,
+        querySelector: () => getEl("qs"),
+        querySelectorAll: () => [],
+        addEventListener(){},
+      },
+      localStorage: { getItem: () => lang, setItem(){} },
+      navigator: { language: lang === "ko" ? "ko" : "en-US" },
+      fetch: async (url) => ({
+        ok: true, status: 200,
+        json: async () => {
+          if (url.includes("/admin/api/overview")) return makeOverview(maxCtx, empty);
+          if (url.includes("/admin/api/me")) return { email: "admin@example.com", node_id: "node-1", role: "all" };
+          if (url.includes("/admin/api/policy")) return samplePolicy;
+          if (url.includes("/admin/api/identities/acc_test1")) return sampleDetail;
+          if (url.includes("/admin/api/identities")) return sampleIdentities;
+          if (url.includes("/admin/api/ledger")) return sampleLedger;
+          return {};
+        },
+      }),
+      setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1,
+      URLSearchParams, encodeURIComponent, console,
+      Number, Math, Object, Array, String, Date, JSON, Promise, RegExp, Map, Set, Error,
+    };
+    vm.runInNewContext(i18nSrc, sbox);
+    vm.runInNewContext(adminSrc, sbox);
+    for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+
+    if (unhandled.length > 0) {
+      throw new Error(`Unhandled rejection on ${pathname} (maxCtx=${maxCtx}, lang=${lang}): ${unhandled[0]}`);
+    }
+    const radarHtml = getEl("health-radar").innerHTML;
+    if (!radarHtml || radarHtml.includes("Loading operational telemetry")) {
+      throw new Error(`Health radar did not render on ${pathname} (maxCtx=${maxCtx}, lang=${lang})`);
+    }
+    if (maxCtx === 0 && !radarHtml.includes("\u221e")) {
+      throw new Error(`Unbounded ctx indicator missing on ${pathname} (lang=${lang}): ${radarHtml}`);
+    }
+    if (maxCtx > 0 && !radarHtml.includes("%")) {
+      throw new Error(`Bounded ctx pct missing on ${pathname} (lang=${lang}): ${radarHtml}`);
+    }
+  } finally {
+    process.removeListener("unhandledRejection", onRejection);
+  }
+}
+
+(async () => {
+  const cases = [
+    { pathname: "/admin/overview", maxCtx: 0, empty: false, lang: "ko" },
+    { pathname: "/admin/overview", maxCtx: 0, empty: false, lang: "en" },
+    { pathname: "/admin/overview", maxCtx: 280000, empty: false, lang: "ko" },
+    { pathname: "/admin/overview", maxCtx: 0, empty: true, lang: "en" },
+    { pathname: "/admin/policy", maxCtx: 0, empty: false, lang: "ko" },
+    { pathname: "/admin/workers", maxCtx: 0, empty: false, lang: "en" },
+    { pathname: "/admin/identities", maxCtx: 0, empty: false, lang: "ko" },
+    { pathname: "/admin/identities/acc_test1", maxCtx: 0, empty: false, lang: "ko" },
+    { pathname: "/admin/audit", maxCtx: 0, empty: false, lang: "en" },
+  ];
+  for (const c of cases) {
+    await runCase(c);
+  }
+  console.log("ALL_ADMIN_VIEWS_OK", cases.length);
+})();
+"""
+    res = subprocess.run([node_bin, "-e", harness, str(static_dir)], capture_output=True, text=True)
+    assert res.returncode == 0, f"admin.js runtime test failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    assert "ALL_ADMIN_VIEWS_OK 9" in res.stdout
