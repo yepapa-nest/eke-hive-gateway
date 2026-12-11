@@ -191,6 +191,37 @@ def test_policy_clamping_and_credit_math():
     est_tools = estimate_prompt_tokens({"messages": [{"role": "user", "content": cjk_greeting}], "tools": tools_sample})
     assert 1300 <= est_tools <= 2100
 
+    # 3c) Resolution-aware image token estimation (PNG / JPEG / WebP headers vs remote fallback)
+    import base64
+    import struct
+
+    def _fake_png(w: int, h: int) -> str:
+        hdr = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", w, h) + b"\x08\x02\x00\x00\x00"
+        return "data:image/png;base64," + base64.b64encode(hdr).decode("ascii")
+
+    def _fake_jpeg(w: int, h: int) -> str:
+        # SOI + APP0 dummy + SOF0 with (h, w)
+        hdr = b"\xff\xd8\xff\xe0\x00\x04\x00\x00\xff\xc0\x00\x0b\x08" + struct.pack(">HH", h, w) + b"\x01\x01\x11\x00"
+        return "data:image/jpeg;base64," + base64.b64encode(hdr).decode("ascii")
+
+    def _fake_webp_vp8x(w: int, h: int) -> str:
+        hdr = b"RIFF\x20\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00" + (w - 1).to_bytes(3, "little") + (h - 1).to_bytes(3, "little")
+        return "data:image/webp;base64," + base64.b64encode(hdr).decode("ascii")
+
+    sample_prompt = "Please describe every visual element in this attached image clearly."
+    base_txt = estimate_prompt_tokens({"messages": [{"role": "user", "content": sample_prompt}]})
+    est_png_640 = estimate_prompt_tokens({"messages": [{"role": "user", "content": [{"type": "text", "text": sample_prompt}, {"type": "image_url", "image_url": {"url": _fake_png(640, 640)}}]}]})
+    assert (est_png_640 - base_txt) == 402  # (640/32)^2 + 2
+
+    est_jpg_1080 = estimate_prompt_tokens({"messages": [{"role": "user", "content": [{"type": "text", "text": sample_prompt}, {"type": "image_url", "image_url": {"url": _fake_jpeg(1080, 2400)}}]}]})
+    assert (est_jpg_1080 - base_txt) == 2552  # 34*75 + 2
+
+    est_webp_4k = estimate_prompt_tokens({"messages": [{"role": "user", "content": [{"type": "text", "text": sample_prompt}, {"type": "image_url", "image_url": {"url": _fake_webp_vp8x(4000, 3000)}}]}]})
+    assert (est_webp_4k - base_txt) == 7933  # clamped to max_px=8,192,000
+
+    est_remote = estimate_prompt_tokens({"messages": [{"role": "user", "content": [{"type": "text", "text": sample_prompt}, {"type": "image_url", "image_url": {"url": "https://example.com/a.jpg"}}]}]})
+    assert (est_remote - base_txt) == 1024  # fallback 1024
+
     # 4) Credit math: cached tokens excluded (0.0x)
     charged = compute_credits(prompt_tokens=10_000, cached_tokens=8_000, completion_tokens=500, rates=rs["credit_rates"])
     assert charged == 2_500

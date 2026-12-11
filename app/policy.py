@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import base64
 import json
 import math
+import struct
 from dataclasses import dataclass
 from typing import Any
 
@@ -107,12 +109,157 @@ def extract_requested_thinking(body: dict[str, Any]) -> str | None:
     return None
 
 
+_IMG_FACTOR = 32
+_IMG_MIN_PX = 65_536
+_IMG_MAX_PX = 8_192_000  # 8000 merged vision tokens * 32 * 32
+_IMG_FALLBACK_TOKENS = 1024
+_IMG_LOW_DETAIL_TOKENS = 256
+_IMG_HEADER_B64_CHARS = 88_000  # ~66 KiB decoded header prefix (covers EXIF/ICC before JPEG SOF)
+
+
+def _extract_image_dimensions(data: bytes) -> tuple[int, int] | None:
+    """Parse (width, height) from common image headers without external dependencies."""
+    n = len(data)
+    if n < 10:
+        return None
+    # PNG: 8-byte signature + IHDR chunk (width, height at bytes 16..24)
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and n >= 24:
+        w, h = struct.unpack(">II", data[16:24])
+        return (w, h) if w > 0 and h > 0 else None
+    # GIF87a / GIF89a
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        w, h = struct.unpack("<HH", data[6:10])
+        return (w, h) if w > 0 and h > 0 else None
+    # BMP
+    if data[:2] == b"BM" and n >= 26:
+        w, h = struct.unpack("<ii", data[18:26])
+        h = abs(h)
+        return (w, h) if w > 0 and h > 0 else None
+    # WebP (RIFF....WEBP)
+    if data[:4] == b"RIFF" and n >= 30 and data[8:12] == b"WEBP":
+        chunk = data[12:16]
+        if chunk == b"VP8X" and n >= 30:
+            w = 1 + int.from_bytes(data[24:27], "little")
+            h = 1 + int.from_bytes(data[27:30], "little")
+            return (w, h) if w > 0 and h > 0 else None
+        if chunk == b"VP8 " and n >= 30 and data[23:26] == b"\x9d\x01\x2a":
+            w, h = struct.unpack("<HH", data[26:30])
+            w &= 0x3FFF
+            h &= 0x3FFF
+            return (w, h) if w > 0 and h > 0 else None
+        if chunk == b"VP8L" and n >= 25 and data[20] == 0x2F:
+            bits = struct.unpack("<I", data[21:25])[0]
+            w = (bits & 0x3FFF) + 1
+            h = ((bits >> 14) & 0x3FFF) + 1
+            return (w, h) if w > 0 and h > 0 else None
+    # JPEG: scan marker segments until SOF0..SOF15 (excluding DHT/DAC/JPG)
+    if data[:2] == b"\xff\xd8":
+        i = 2
+        while i + 4 <= n:
+            if data[i] != 0xFF:
+                i += 1
+                continue
+            while i < n and data[i] == 0xFF:
+                i += 1
+            if i >= n:
+                break
+            marker = data[i]
+            i += 1
+            if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+                continue
+            if i + 2 > n:
+                break
+            seg_len = struct.unpack(">H", data[i : i + 2])[0]
+            if seg_len < 2:
+                break
+            if (0xC0 <= marker <= 0xC3) or (0xC5 <= marker <= 0xC7) or (0xC9 <= marker <= 0xCB) or (0xCD <= marker <= 0xCF):
+                if i + 7 <= n:
+                    h, w = struct.unpack(">HH", data[i + 3 : i + 7])
+                    return (w, h) if w > 0 and h > 0 else None
+                break
+            if marker == 0xDA:  # SOS: image scan data starts
+                break
+            i += seg_len
+    return None
+
+
+def _qwen4_image_tokens(width: int, height: int) -> int:
+    """Exact Qwen4 16x16 patch + 2x2 merge (factor 32) vision token count plus start/end tokens."""
+    if width <= 0 or height <= 0:
+        return _IMG_FALLBACK_TOKENS
+    f = _IMG_FACTOR
+    hb = max(f, round(height / f) * f)
+    wb = max(f, round(width / f) * f)
+    if hb * wb > _IMG_MAX_PX:
+        beta = math.sqrt(height * width / _IMG_MAX_PX)
+        hb = max(f, math.floor(height / beta / f) * f)
+        wb = max(f, math.floor(width / beta / f) * f)
+    elif hb * wb < _IMG_MIN_PX:
+        beta = math.sqrt(_IMG_MIN_PX / (height * width))
+        hb = math.ceil(height * beta / f) * f
+        wb = math.ceil(width * beta / f) * f
+    return (hb // f) * (wb // f) + 2
+
+
+def _decode_data_uri_prefix(uri: str) -> bytes | None:
+    if not uri.startswith("data:"):
+        return None
+    comma = uri.find(",")
+    if comma < 0 or ";base64" not in uri[:comma].lower():
+        return None
+    raw = uri[comma + 1 : comma + 1 + _IMG_HEADER_B64_CHARS]
+    if "\n" in raw or "\r" in raw or " " in raw:
+        raw = "".join(raw.split())
+    usable = (len(raw) // 4) * 4
+    if usable <= 0:
+        return None
+    try:
+        return base64.b64decode(raw[:usable], validate=False)
+    except Exception:
+        return None
+
+
+def _estimate_image_item_tokens(item: dict[str, Any]) -> int:
+    url = ""
+    detail = ""
+    img_obj = item.get("image_url")
+    if isinstance(img_obj, dict):
+        url = str(img_obj.get("url") or "")
+        detail = str(img_obj.get("detail") or "").lower()
+    elif isinstance(img_obj, str):
+        url = img_obj
+    elif isinstance(item.get("url"), str):
+        url = item["url"]
+    elif isinstance(item.get("source"), dict):
+        src = item["source"]
+        if isinstance(src.get("data"), str):
+            raw = src["data"][:_IMG_HEADER_B64_CHARS]
+            usable = (len(raw) // 4) * 4
+            if usable > 0:
+                try:
+                    dims = _extract_image_dimensions(base64.b64decode(raw[:usable], validate=False))
+                    if dims is not None:
+                        return _qwen4_image_tokens(dims[0], dims[1])
+                except Exception:
+                    pass
+        elif isinstance(src.get("url"), str):
+            url = src["url"]
+
+    if url:
+        header = _decode_data_uri_prefix(url)
+        if header is not None:
+            dims = _extract_image_dimensions(header)
+            if dims is not None:
+                return _qwen4_image_tokens(dims[0], dims[1])
+    return _IMG_LOW_DETAIL_TOKENS if detail == "low" else _IMG_FALLBACK_TOKENS
+
+
 def estimate_prompt_tokens(body: dict[str, Any]) -> int:
-    """Calibrated Qwen4 token estimator separating ASCII/JSON (~3.5 chars/tok) and non-ASCII/CJK (~1.5 chars/tok)."""
+    """Calibrated Qwen4 token estimator separating ASCII/JSON (~3.5 chars/tok), non-ASCII/CJK (~1.5 chars/tok), and header-parsed image geometry."""
     ascii_chars = 0
     non_ascii_chars = 0
     msg_overhead = 0
-    images = 0
+    image_tokens = 0
 
     def add_text(s: str) -> None:
         nonlocal ascii_chars, non_ascii_chars
@@ -129,7 +276,7 @@ def estimate_prompt_tokens(body: dict[str, Any]) -> int:
         add_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
 
     def walk_content(val: Any) -> None:
-        nonlocal images
+        nonlocal image_tokens
         if isinstance(val, str):
             add_text(val)
         elif isinstance(val, list):
@@ -139,7 +286,7 @@ def estimate_prompt_tokens(body: dict[str, Any]) -> int:
                 elif isinstance(item, dict):
                     itype = item.get("type")
                     if itype in ("image_url", "input_image", "image"):
-                        images += 1
+                        image_tokens += _estimate_image_item_tokens(item)
                     elif "text" in item and isinstance(item["text"], str):
                         add_text(item["text"])
                     else:
@@ -166,7 +313,6 @@ def estimate_prompt_tokens(body: dict[str, Any]) -> int:
 
     # Calibrated against Qwen4-35B-A3B tokenizer (json_tools 3.76, code 3.91, kor ~1.7 non-ascii chars/tok)
     text_tokens = math.ceil(ascii_chars / 3.5 + non_ascii_chars / 1.5) + msg_overhead
-    image_tokens = images * 1600
     return max(16, text_tokens + image_tokens)
 
 
@@ -366,7 +512,7 @@ def apply_request_policy(
         preset_key = "non_thinking" if applied_lv == "none" else "thinking"
         preset = msd.get(preset_key)
         if isinstance(preset, dict):
-            for field in ("temperature", "top_p", "top_k", "presence_penalty"):
+            for field in ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty"):
                 if field not in out or out.get(field) is None:
                     val = preset.get(field)
                     if val is not None:
