@@ -112,7 +112,7 @@ class Database:
             await conn.execute(
                 """
                 INSERT INTO workers (worker_id, name, upstream_url, max_concurrent, max_active_ctx, weight, enabled, region)
-                VALUES ($1, $2, $3, 10, 280000, 100, TRUE, 'local')
+                VALUES ($1, $2, $3, 10, 0, 100, TRUE, 'local')
                 ON CONFLICT (worker_id) DO NOTHING
                 """,
                 self.settings.default_worker_id,
@@ -344,7 +344,7 @@ class Database:
             if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
                 raise ValueError("upstream_url must be a valid http:// or https:// URL")
             max_concurrent = int(data.get("max_concurrent", row["max_concurrent"] if row else 10))
-            max_active_ctx = int(data.get("max_active_ctx", row["max_active_ctx"] if row else 280000))
+            max_active_ctx = int(data.get("max_active_ctx", row["max_active_ctx"] if row else 0))
             weight = int(data.get("weight", row["weight"] if row else 100))
             if max_concurrent < 1:
                 raise ValueError("max_concurrent must be >= 1")

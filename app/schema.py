@@ -81,7 +81,7 @@ CREATE TABLE IF NOT EXISTS workers (
     name                TEXT NOT NULL,
     upstream_url        TEXT NOT NULL,
     max_concurrent      INTEGER NOT NULL DEFAULT 10,
-    max_active_ctx      INTEGER NOT NULL DEFAULT 280000,
+    max_active_ctx      INTEGER NOT NULL DEFAULT 0,
     weight              INTEGER NOT NULL DEFAULT 100,
     enabled             BOOLEAN NOT NULL DEFAULT TRUE,
     region              TEXT NOT NULL DEFAULT 'local',
@@ -206,7 +206,7 @@ DEFAULT_RUNTIME_SETTINGS: dict[str, Any] = {
     },
     "concurrency_limits": {
         "max_concurrent_requests": 10,
-        "max_active_ctx_tokens": 280_000,
+        "max_active_ctx_tokens": 0,
         "per_key_concurrency": 4,
         "min_reserve_output_tokens": 128,
     },

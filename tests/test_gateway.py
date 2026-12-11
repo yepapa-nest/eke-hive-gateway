@@ -14,8 +14,9 @@ from httpx import ASGITransport
 from app.config import Settings
 from app.main import AuditLogMiddleware, create_app
 from app.policy import apply_request_policy, compute_credits, estimate_prompt_tokens
-from app.proxy import _rendezvous_rank, extract_sticky_key
+from app.proxy import GatewayState, _rendezvous_rank, _slot_rejection_response, extract_sticky_key
 from app.redis_store import RedisStore
+from app.schema import DEFAULT_RUNTIME_SETTINGS
 from app.security import (
     extract_client_ip_from_headers,
     hash_identity,
@@ -1046,3 +1047,102 @@ async def test_multi_worker_sticky_routing_and_transparent_failover(tmp_path):
                     await conn.execute("DELETE FROM accounts WHERE account_id = $1", created_account_id)
                 await conn.execute("DELETE FROM workers WHERE worker_id = ANY($1::text[])", [w_a, w_b])
             await app.state.gw.invalidate_all_caches()
+
+
+def test_slot_rejection_http_status_and_retry_after():
+    code, err_type, msg, headers = _slot_rejection_response("per_key_concurrency")
+    assert code == 429
+    assert err_type == "rate_limit_error"
+    assert "per_key_concurrency" in msg
+    assert headers.get("Retry-After") == "3"
+
+    for reason in (
+        "active_context_budget",
+        "worker_concurrency",
+        "global_concurrency",
+        "profile_concurrency",
+        "no_enabled_workers",
+    ):
+        code, err_type, msg, headers = _slot_rejection_response(reason)
+        assert code == 503, f"expected 503 for {reason}, got {code}"
+        assert err_type == "server_error"
+        assert reason in msg
+        assert headers.get("Retry-After") == "3"
+
+
+@pytest.mark.asyncio
+async def test_unlimited_active_ctx_default_and_worker_selection():
+    assert DEFAULT_RUNTIME_SETTINGS["concurrency_limits"]["max_active_ctx_tokens"] == 0
+
+    captured: dict = {}
+
+    class _FakeRedis:
+        async def get_worker_telemetry(self, wid):
+            return {"healthy": True, "pending_requests": 0, "experts_resident": 10240, "experts_total": 10240}
+
+        async def is_worker_circuit_open(self, wid):
+            return False
+
+        async def get_worker_load(self, wid):
+            return 2, 500_000
+
+        async def acquire_slot(self, **kwargs):
+            captured.update(kwargs)
+            return True, "ok", 3, 660_000
+
+    class _FakeState(GatewayState):
+        def __init__(self):
+            self.redis = _FakeRedis()  # type: ignore[assignment]
+
+        async def get_workers(self):
+            return [
+                {
+                    "worker_id": "w1",
+                    "name": "W1",
+                    "upstream_url": "http://127.0.0.1:8001",
+                    "max_concurrent": 10,
+                    "max_active_ctx": 0,
+                    "weight": 100,
+                    "enabled": True,
+                }
+            ]
+
+    st = _FakeState()
+    worker, reason = await st.select_worker_and_acquire(
+        req_id="req_test_unlimited",
+        profile={"profile_id": "qwen4-assistant", "max_concurrent": 10},
+        key_id="k1",
+        est_ctx=160_000,
+        runtime_settings=DEFAULT_RUNTIME_SETTINGS,
+    )
+    assert worker is not None
+    assert reason == "ok"
+    assert captured["ctx_max"] == 0
+
+
+@pytest.mark.skipif(not RUN_INTEGRATION, reason="Set EHG_RUN_INTEGRATION_TESTS=1 to run DB/Redis integration tests")
+@pytest.mark.asyncio
+async def test_redis_acquire_slot_unlimited_ctx(tmp_path):
+    settings = _make_integration_settings(tmp_path)
+    store = RedisStore(settings.redis_url, slot_ttl_s=60)
+    await store.connect()
+    wid = f"test-unlim-{uuid.uuid4().hex[:8]}"
+    prof = f"prof-{uuid.uuid4().hex[:8]}"
+    key = f"key-{uuid.uuid4().hex[:8]}"
+    r1 = f"req-{uuid.uuid4().hex[:8]}"
+    r2 = f"req-{uuid.uuid4().hex[:8]}"
+    try:
+        ok1, reason1, _, ctx1 = await store.acquire_slot(
+            req_id=r1, worker_id=wid, profile_id=prof, key_id=key,
+            est_ctx=200_000, worker_max=10, ctx_max=0, profile_max=10, key_max=4, global_max=10,
+        )
+        assert ok1 and reason1 == "ok" and ctx1 == 200_000
+        ok2, reason2, _, ctx2 = await store.acquire_slot(
+            req_id=r2, worker_id=wid, profile_id=prof, key_id=key,
+            est_ctx=200_000, worker_max=10, ctx_max=0, profile_max=10, key_max=4, global_max=10,
+        )
+        assert ok2 and reason2 == "ok" and ctx2 == 400_000
+    finally:
+        await store.release_slot(req_id=r1, worker_id=wid, profile_id=prof, key_id=key)
+        await store.release_slot(req_id=r2, worker_id=wid, profile_id=prof, key_id=key)
+        await store.close()

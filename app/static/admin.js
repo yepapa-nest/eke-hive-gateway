@@ -322,13 +322,15 @@
     });
 
     const maxConc = Math.max(1, Number(live.max_concurrent_requests || 10));
-    const maxCtx = Math.max(1, Number(live.max_active_ctx_tokens || 280000));
+    const maxCtx = Number(live.max_active_ctx_tokens || 0);
     const liveConcPct = Math.round(((live.global_inflight || 0) / maxConc) * 100);
-    const liveCtxPct = Math.round(((live.total_active_ctx_tokens || 0) / maxCtx) * 100);
     if (liveConcPct >= 90) risks.push(t("sig_live_conc_sat", { cur: live.global_inflight, max: maxConc }));
     else if (liveConcPct >= 75) watches.push(t("sig_live_conc_high", { cur: live.global_inflight, max: maxConc }));
-    if (liveCtxPct >= 90) risks.push(t("sig_ctx_sat", { pct: liveCtxPct }));
-    else if (liveCtxPct >= 75) watches.push(t("sig_ctx_high", { pct: liveCtxPct }));
+    if (maxCtx > 0) {
+      const liveCtxPct = Math.round(((live.total_active_ctx_tokens || 0) / maxCtx) * 100);
+      if (liveCtxPct >= 90) risks.push(t("sig_ctx_sat", { pct: liveCtxPct }));
+      else if (liveCtxPct >= 75) watches.push(t("sig_ctx_high", { pct: liveCtxPct }));
+    }
 
     const peakConc = Number(s.peak_concurrency || 0);
     if (peakConc >= Math.ceil(maxConc * 0.8)) {
@@ -707,7 +709,9 @@
     const tel = w.telemetry || {};
     const healthy = tel.healthy === true;
     const concPct = Math.min(100, Math.round(((w.active_requests || 0) / Math.max(1, w.max_concurrent)) * 100));
-    const ctxPct = Math.min(100, Math.round(((w.active_ctx_tokens || 0) / Math.max(1, w.max_active_ctx)) * 100));
+    const wMaxCtx = Number(w.max_active_ctx || 0);
+    const ctxPct = wMaxCtx > 0 ? Math.min(100, Math.round(((w.active_ctx_tokens || 0) / wMaxCtx) * 100)) : 0;
+    const ctxCapTxt = wMaxCtx > 0 ? fmtCompact(wMaxCtx) : "∞";
     const vramUsed = tel.vram_used_mib || 0;
     const vramTotal = tel.vram_total_mib || 0;
     const vramPct = vramTotal > 0 ? Math.min(100, Math.round((vramUsed / vramTotal) * 100)) : 0;
@@ -740,7 +744,7 @@
             <div class="bar"><div class="bar-fill ${concPct > 85 ? "red" : concPct > 65 ? "amber" : ""}" style="width:${concPct}%"></div></div>
           </div>
           <div>
-            <div class="meter-label"><span>${esc(t("meter_ctx"))}</span><span class="mono">${fmtCompact(w.active_ctx_tokens)} / ${fmtCompact(w.max_active_ctx)}</span></div>
+            <div class="meter-label"><span>${esc(t("meter_ctx"))}</span><span class="mono">${fmtCompact(w.active_ctx_tokens)} / ${ctxCapTxt}</span></div>
             <div class="bar"><div class="bar-fill ${ctxPct > 85 ? "red" : ctxPct > 65 ? "amber" : ""}" style="width:${ctxPct}%"></div></div>
           </div>
           <div>
@@ -792,7 +796,10 @@
     $("txt-redis").textContent = live.redis_ok ? t("infra_connected") : t("infra_down");
 
     $("live-inflight-pill").textContent = t("pill_inflight", { cur: live.global_inflight, max: live.max_concurrent_requests });
-    $("live-ctx-pill").textContent = t("pill_active_ctx", { cur: fmtCompact(live.total_active_ctx_tokens), max: fmtCompact(live.max_active_ctx_tokens) });
+    $("live-ctx-pill").textContent = t("pill_active_ctx", {
+      cur: fmtCompact(live.total_active_ctx_tokens),
+      max: Number(live.max_active_ctx_tokens || 0) > 0 ? fmtCompact(live.max_active_ctx_tokens) : "∞",
+    });
 
     $("kpi-reqs").textContent = fmtNum(s.total_requests);
     $("kpi-reqs-sub").textContent = t("kpi_reqs_sub", {
@@ -910,7 +917,7 @@
     $("pol-max-ctx").value = rs.max_context_length ?? 262144;
     $("pol-max-thinking").value = normLv(rs.max_thinking_level);
     $("pol-max-conc").value = conc.max_concurrent_requests ?? 10;
-    $("pol-max-active-ctx").value = conc.max_active_ctx_tokens ?? 280000;
+    $("pol-max-active-ctx").value = conc.max_active_ctx_tokens ?? 0;
     $("pol-per-key-conc").value = conc.per_key_concurrency ?? 4;
     $("pol-min-reserve").value = conc.min_reserve_output_tokens ?? 128;
 

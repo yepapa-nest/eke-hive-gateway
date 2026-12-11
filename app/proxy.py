@@ -174,7 +174,7 @@ class GatewayState:
         global_max = int(conc.get("max_concurrent_requests", 10))
         key_max = int(conc.get("per_key_concurrency", 4))
         profile_max = int(profile.get("max_concurrent", 10))
-        global_ctx_max = int(conc.get("max_active_ctx_tokens", 280_000))
+        global_ctx_max = int(conc.get("max_active_ctx_tokens", 0))
 
         # Collect health, circuit-breaker state, Redis load, and live worker telemetry
         candidates: list[dict[str, Any]] = []
@@ -186,10 +186,10 @@ class GatewayState:
             cur_w, cur_c = await self.redis.get_worker_load(wid)
             w_max = max(1, int(w.get("max_concurrent", 10)))
             w_ctx_raw = int(w.get("max_active_ctx") or 0)
-            # Worker-specific active context cap takes precedence over global default (allows heterogeneous GPUs)
+            # Worker-specific active context cap takes precedence over global default (0 = unlimited)
             w_ctx_max = w_ctx_raw if w_ctx_raw > 0 else global_ctx_max
-            c_max = max(1, w_ctx_max or 280_000)
-            load_ratio = max(cur_w / w_max, cur_c / c_max)
+            ctx_ratio = (cur_c / w_ctx_max) if w_ctx_max > 0 else 0.0
+            load_ratio = max(cur_w / w_max, ctx_ratio)
             pending = int((tel or {}).get("pending_requests") or 0)
             pending_pen = min(0.5, max(0, pending) * 0.08)
             exp_res = int((tel or {}).get("experts_resident") or 0)
@@ -263,11 +263,32 @@ class GatewayState:
         return None, last_reason
 
 
-def _openai_error(status_code: int, code: str, message: str, err_type: str = "invalid_request_error") -> JSONResponse:
+def _openai_error(
+    status_code: int,
+    code: str,
+    message: str,
+    err_type: str = "invalid_request_error",
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
     return JSONResponse(
         status_code=status_code,
         content={"error": {"message": message, "type": err_type, "code": code}},
+        headers=headers,
     )
+
+
+def _slot_rejection_response(slot_reason: str) -> tuple[int, str, str, dict[str, str]]:
+    """Map slot rejection reason to HTTP status, error type, message, and headers.
+
+    Per-key concurrency limits return 429 with a short Retry-After header.
+    Shared worker/gateway capacity saturation returns 503 Service Unavailable so
+    clients treat it as transient server load rather than account quota exhaustion.
+    """
+    msg = f"Gateway capacity busy ({slot_reason}). Please retry shortly."
+    headers = {"Retry-After": "3"}
+    if slot_reason == "per_key_concurrency":
+        return 429, "rate_limit_error", msg, headers
+    return 503, "server_error", msg, headers
 
 
 async def authenticate_api_key(request: Request, state: GatewayState) -> dict[str, Any]:
@@ -569,7 +590,7 @@ async def handle_chat_completions(request: Request, state: GatewayState):
         sticky_key=sticky_key,
     )
     if worker is None:
-        msg = f"Gateway capacity busy ({slot_reason}). Please retry shortly."
+        http_status, err_type, msg, resp_headers = _slot_rejection_response(slot_reason)
         await state.db.log_rejected_request(
             request_id=req_id,
             node_id=state.settings.gateway_node_id,
@@ -579,7 +600,7 @@ async def handle_chat_completions(request: Request, state: GatewayState):
             profile_id=profile["profile_id"],
             requested_model=requested_model,
             status="rate_limited",
-            http_status=429,
+            http_status=http_status,
             error_code=slot_reason,
             error_message=msg,
         )
@@ -591,12 +612,12 @@ async def handle_chat_completions(request: Request, state: GatewayState):
             key_prefix=key_ctx["key_prefix"],
             profile_id=profile["profile_id"],
             requested_model=requested_model,
-            http_status=429,
+            http_status=http_status,
             status="rate_limited",
             error_code=slot_reason,
             error_message=msg,
         )
-        return _openai_error(429, slot_reason, msg, "rate_limit_error")
+        return _openai_error(http_status, slot_reason, msg, err_type, headers=resp_headers)
 
     worker_id = str(worker["worker_id"])
     slot_concurrency = int(worker.get("_slot_concurrency", 0))

@@ -348,7 +348,7 @@
               </div>
               <div class="field">
                 <label data-i18n="lbl_global_active_ctx">Global Active Context Budget (tokens)</label>
-                <input type="number" id="pol-max-active-ctx" min="16384" step="10000" />
+                <input type="number" id="pol-max-active-ctx" min="0" step="10000" placeholder="0 = unlimited" />
               </div>
               <div class="field">
                 <label data-i18n="lbl_per_key_conc">Per-Key Max Concurrent</label>
@@ -486,7 +486,7 @@
               </div>
               <div class="field">
                 <label data-i18n="lbl_max_active_ctx">Max Active Context</label>
-                <input type="number" id="wf-ctx" value="280000" min="16384" step="10000" />
+                <input type="number" id="wf-ctx" value="0" min="0" step="10000" placeholder="0 = unlimited" />
               </div>
               <div class="field">
                 <label data-i18n="lbl_weight">Weight</label>
